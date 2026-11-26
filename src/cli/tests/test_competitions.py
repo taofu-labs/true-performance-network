@@ -22,16 +22,15 @@ class FakeResponse:
 
 def stub_leader(monkeypatch, extra_fields=None):
     comp = {
-        "id": "comp-a", "name": "comp-a", "start_block": 0, "commit_end_block": 10,
-        "scoring_end_block": 20, "emission_distribution": [1.0], "top_n": 1,
-        "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
+        "id": "comp-a", "name": "comp-a", "start_block": 0, "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
     }
     comp.update(extra_fields or {})
     leader_config_client._cache.clear()
     leader_config_client._cache_time.clear()
     monkeypatch.setattr(
         leader_config_client.requests, "get",
-        lambda url, timeout: FakeResponse({"competitions": [comp]}),
+        lambda url, timeout: FakeResponse({"block": 5, "receiver": "5leader"} if url.endswith("/v1/head")
+                                          else {"competitions": [comp]}),
     )
 
 
@@ -45,7 +44,7 @@ def test_competitions_shows_active_only_by_default(monkeypatch):
 
 
 def test_competitions_all_flag_shows_inactive_too(monkeypatch):
-    stub_leader(monkeypatch, {"start_block": 500, "commit_end_block": 510, "scoring_end_block": 520})
+    stub_leader(monkeypatch, {"start_block": 500})
     monkeypatch.setattr(chain, "get_subtensor", lambda network=None: (_ for _ in ()).throw(RuntimeError("no chain")))
 
     # Not active at block 0, so default (active-only) view finds nothing.

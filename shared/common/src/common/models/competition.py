@@ -2,22 +2,37 @@ from enum import Enum
 from typing import List, Optional
 from pydantic import BaseModel, field_validator, model_validator
 
+from common.models.submission import SubmittedModel
 
-class CompetitionPhase(str, Enum):
-    OPEN = "open"                  # start_block → commit_end_block
-    REVEALING = "revealing"        # commit_end_block → commit_end_block + reveal_grace_blocks
-    SCORING = "scoring"            # commit_end_block + grace → scoring_end_block
-    DISTRIBUTING = "distributing"  # scoring_end_block → distribution_end_block
-    COMPLETE = "complete"          # distribution_end_block reached
+
+class SeedKing(SubmittedModel):
+    # Paid this version's share while the seed holds the hill. None, or not
+    # registered on the subnet = the share burns to uid 0.
+    hotkey: Optional[str] = None
+
+    @field_validator("hotkey")
+    @classmethod
+    def normalize_hotkey(cls, v: Optional[str]) -> Optional[str]:
+        """Store it as the metagraph shows it (prefix 42): weights match on that string."""
+        if not v or not v.strip():
+            return None
+        from bittensor import sp_core
+        try:
+            return sp_core.ss58_encode(sp_core.ss58_decode(v.strip()))
+        except ValueError:
+            raise ValueError(f"seed_king.hotkey {v!r} is not an ss58 address") from None
 
 
 class CompetitionType(str, Enum):
-    BENCHMARK_FLOOR = "benchmark_floor"  # benchmarks are pass/fail floors; rank by lowest measured memory
-    # Measured memory is a pass/fail cap; rank by highest benchmark composite.
+    # Gates: every benchmark >= min_score and kl_norm >= min_kl_score. The hill
+    # is taken on lower measured memory.
+    MEMORY_GATED = "memory_gated"
+    # Gate: measured memory <= max_gpu_memory_kb. The hill is taken on a higher
+    # benchmark composite (weakest benchmark x KL multiplier).
     GPU_MEMORY_CEILING = "gpu_memory_ceiling"
 
 
-# Reserved run name: miners commit the KL run as {"b": "kl", "r": "r1234"}, so it
+# Reserved run name: miners submit the KL run as {"b": "kl", "r": "r1234"}, so it
 # arrives through MinerSubmission.run_ids without a payload spec bump.
 KL_RUN_NAME = "kl"
 
@@ -31,13 +46,16 @@ class BenchmarkTask(BaseModel):
     fluid_epoch_id: Optional[str] = None
 
 
-class ModelRequirements(BaseModel):
-    format: str = "gguf"
+# Version 1 was commit/reveal; such a row must fail to load, not run with its
+# old fields ignored.
+SPEC_SCHEMA_VERSION = 2
 
 
 class CompetitionSpec(BaseModel):
-    schema_version: int = 1
+    schema_version: int = SPEC_SCHEMA_VERSION
+    # Lineage id: stays the same across versions. (id, version) names one spec.
     id: str
+    version: int = 1
     name: str
     description: Optional[str] = None
     model_repo: Optional[str] = None  # HF repo ID of the base model miners should optimize
@@ -46,27 +64,41 @@ class CompetitionSpec(BaseModel):
     # None disables KL scoring.
     kl_corpus_id: Optional[str] = None
 
+    # Live from start_block until end_block (exclusive). No end_block = open-ended;
+    # an admin closes the competition by setting one.
     start_block: int
-    commit_end_block: int
-    scoring_end_block: int
+    end_block: Optional[int] = None
 
-    top_n: int = 5
-    emission_distribution: List[float]
     benchmarks: List[BenchmarkTask]
-    model_requirements: ModelRequirements = ModelRequirements()
-    reveal_grace_blocks: int = 150
 
     emission_weight: float = 1.0  # this competition's fixed share of total network weight (0,1]
-    distribution_blocks: int = 0  # blocks after scoring_end_block it keeps distributing that share
 
-    competition_type: CompetitionType = CompetitionType.BENCHMARK_FLOOR
-    # Cap on the GPU memory the coordinator measures while loading the candidate,
-    # in KB. Required for GPU_MEMORY_CEILING competitions.
-    #
-    # This is GPU bytes at full offload, as the benchmark coordinator measures
-    # them — not host RAM. A threshold carried over from the old CPU-side RAM
-    # measurement does not transfer.
+    competition_type: CompetitionType = CompetitionType.MEMORY_GATED
+    # GPU_MEMORY_CEILING only: cap on the GPU memory (KB, full offload) the
+    # coordinator measures while loading the candidate.
     max_gpu_memory_kb: Optional[int] = None
+    # MEMORY_GATED only: lowest kl_norm a candidate may have. None = no KL gate.
+    min_kl_score: Optional[float] = None
+
+    # King of the hill: see competition.scoring.required_improvement.
+    min_improvement: float = 0.01
+    improvement_decay_blocks: int = 72 * 3600 // 12  # 72 h of 12 s blocks
+    # Blocks a new king's copy stays private in our HF org before it is published.
+    king_private_blocks: int = 7200
+
+    # The team's model to beat: verified like any submission when this version is
+    # created, must be in a public repo, and is never copied. Its share goes to
+    # seed_king.hotkey, or burns without one.
+    seed_king: Optional[SeedKing] = None
+
+    @field_validator("schema_version")
+    @classmethod
+    def schema_version_must_be_current(cls, v: int) -> int:
+        if v != SPEC_SCHEMA_VERSION:
+            raise ValueError(
+                f"competition spec schema_version {v} is not supported (need {SPEC_SCHEMA_VERSION})"
+            )
+        return v
 
     @field_validator("model_repo")
     @classmethod
@@ -83,18 +115,6 @@ class CompetitionSpec(BaseModel):
         return v or None
 
     @model_validator(mode="after")
-    def validate_emission_distribution(self):
-        if len(self.emission_distribution) != self.top_n:
-            raise ValueError(
-                f"emission_distribution has {len(self.emission_distribution)} entries "
-                f"but top_n={self.top_n}. They must match."
-            )
-        total = sum(self.emission_distribution)
-        if abs(total - 1.0) > 0.001:
-            raise ValueError(f"emission_distribution sums to {total}, must be 1.0")
-        return self
-
-    @model_validator(mode="after")
     def validate_kl_run_name_not_a_benchmark(self):
         """A benchmark named `kl` would collide with the multiplier in verified_scores."""
         if any(t.name == KL_RUN_NAME for t in self.benchmarks):
@@ -103,14 +123,8 @@ class CompetitionSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_kl_corpus_has_a_base(self):
-        """A KL run is only meaningful against a pinned base: without one the
-        miner names the base themselves, and can pick a weak model their quant
-        barely diverges from, which makes the multiplier free.
-
-        Enforced on the model rather than in creation_errors because
-        POST /v1/competitions validates the spec and stores it without ever
-        calling creation_errors.
-        """
+        """Without a pinned base the miner picks what they're compared against,
+        e.g. a weak model their quant barely diverges from."""
         if self.kl_corpus_id and not self.model_repo:
             raise ValueError(
                 "kl_corpus_id requires model_repo: it is the base the KL run compares against"
@@ -124,47 +138,38 @@ class CompetitionSpec(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_emission_weight(self):
-        if not (0 < self.emission_weight <= 1.0):
-            raise ValueError(f"emission_weight must be in (0, 1], got {self.emission_weight}")
-        if self.distribution_blocks < 0:
-            raise ValueError(f"distribution_blocks must be >= 0, got {self.distribution_blocks}")
+    def validate_kl_gate_has_a_kl_run(self):
+        if self.min_kl_score is None:
+            return self
+        if not self.kl_corpus_id:
+            raise ValueError("min_kl_score requires kl_corpus_id: without it there is no KL run to gate on")
+        if not (0 < self.min_kl_score <= 1.0):
+            raise ValueError(f"min_kl_score must be in (0, 1], got {self.min_kl_score}")
         return self
 
-    def phase(self, current_block: int) -> CompetitionPhase:
-        if current_block < self.commit_end_block:
-            return CompetitionPhase.OPEN
-        if current_block < self.scoring_starts_at():
-            return CompetitionPhase.REVEALING
-        if current_block < self.scoring_end_block:
-            return CompetitionPhase.SCORING
-        if current_block < self.distribution_end_block():
-            return CompetitionPhase.DISTRIBUTING
-        return CompetitionPhase.COMPLETE
+    @model_validator(mode="after")
+    def validate_numbers(self):
+        if not (0 < self.emission_weight <= 1.0):
+            raise ValueError(f"emission_weight must be in (0, 1], got {self.emission_weight}")
+        if self.version < 1:
+            raise ValueError(f"version must be >= 1, got {self.version}")
+        if self.end_block is not None and self.end_block <= self.start_block:
+            raise ValueError("end_block must be after start_block")
+        if not (0 <= self.min_improvement < 1):
+            raise ValueError(f"min_improvement must be in [0, 1), got {self.min_improvement}")
+        if self.improvement_decay_blocks <= 0:
+            raise ValueError("improvement_decay_blocks must be positive")
+        if self.king_private_blocks < 0:
+            raise ValueError("king_private_blocks must be >= 0")
+        return self
 
-    def scoring_starts_at(self) -> int:
-        """First block where validators should begin scoring (after grace period)."""
-        return self.commit_end_block + self.reveal_grace_blocks
+    @property
+    def run_names(self) -> List[str]:
+        """Runs a submission must name: every benchmark, plus the KL run if configured."""
+        return [t.name for t in self.benchmarks] + ([KL_RUN_NAME] if self.kl_corpus_id else [])
 
-    def distribution_end_block(self) -> int:
-        """Last block (exclusive) this competition's emission_weight is still distributed."""
-        return self.scoring_end_block + self.distribution_blocks
-
-    def is_distributing(self, current_block: int) -> bool:
-        """True once scoring has ended and until the distribution window closes."""
-        return self.scoring_end_block <= current_block < self.distribution_end_block()
-
-    def blocks_until_next_phase(self, current_block: int) -> int:
-        phase = self.phase(current_block)
-        if phase == CompetitionPhase.OPEN:
-            return max(0, self.commit_end_block - current_block)
-        if phase == CompetitionPhase.REVEALING:
-            return max(0, self.scoring_starts_at() - current_block)
-        if phase == CompetitionPhase.SCORING:
-            return max(0, self.scoring_end_block - current_block)
-        if phase == CompetitionPhase.DISTRIBUTING:
-            return max(0, self.distribution_end_block() - current_block)
-        return 0
-
-    def is_active(self, current_block: int) -> bool:
-        return self.start_block <= current_block < self.distribution_end_block()
+    def is_live(self, current_block: int) -> bool:
+        """Accepting submissions and paying its king."""
+        return self.start_block <= current_block and (
+            self.end_block is None or current_block < self.end_block
+        )

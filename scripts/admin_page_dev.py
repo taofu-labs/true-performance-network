@@ -20,7 +20,7 @@ from bittensor import sp_core
 
 from validator import settings as validator_settings
 from validator import store
-from validator.api import LeaderApiMixin, _require_admin_signer
+from validator.api import LeaderApiMixin
 
 
 class FakeSubtensor:
@@ -32,6 +32,12 @@ class FakeSubtensor:
 
 
 class DevLeader(LeaderApiMixin):
+    metagraph = None  # no chain: miner submissions answer 503
+
+    def _get_coordinator(self):  # verifies a seed king; set MOCK_RUNS_FILE to accept its runs
+        from competition.benchmark_client import make_coordinator
+        return make_coordinator()
+
     def __init__(self, db_path):
         self._db = store.init_db(db_path)
         self.subtensor = FakeSubtensor()
@@ -50,13 +56,7 @@ def main():
     validator_settings.ADMIN_SIGNERS = {s.strip() for s in args.signers.split(",") if s.strip()}
     leader = DevLeader(args.db)
     app = web.Application()
-    app.router.add_get("/admin", leader._h_admin_page)
-    app.router.add_get("/v1/admin/head", leader._h_admin_head)
-    app.router.add_get("/v1/competitions", leader._h_list_competitions)
-    app.router.add_get("/v1/competitions/{competition_id}", leader._h_get_competition)
-    app.router.add_post(
-        "/v1/admin/competitions", _require_admin_signer(leader._h_create_competition, leader.hotkey)
-    )
+    leader.routes(app)
     print(f"Open http://localhost:{args.port}/admin  (db: {args.db}, signers: {', '.join(validator_settings.ADMIN_SIGNERS)})")
     web.run_app(app, host="127.0.0.1", port=args.port, print=None)
 

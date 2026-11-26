@@ -23,7 +23,6 @@ package = false
 dev = [
     "pytest>=8.4.1",
     "pytest-asyncio>=1.0.0",
-    "pytest-mock>=3.14.1",
     "huggingface_hub>=1.2.0",
     "requests>=2.31.0",
 ]
@@ -35,10 +34,3 @@ testpaths = [
     "src/validator/tests",
     "src/cli/tests",
 ]
-markers = [
-    "integration: exercises real external deps (localnet); run manually, not part of default suite",
-]
-# Nothing carries the marker today: removing the precheck container left the
-# whole suite runnable in-process. Kept so a future localnet test can opt out.
-# Run those with: uv run python -m pytest -m integration
-addopts = "-m 'not integration'"

@@ -2,35 +2,31 @@
 
 Two validator modes, controlled by `VALIDATOR_MODE` (`.env`):
 
-- **leader** (default) — scans chain reveals, verifies the benchmark and KL run ids
-  miners committed, ranks and scores on what those runs report (including the GPU
-  memory the coordinator measured), computes and sets weights, persists every
-  scoring run to SQLite, and serves a read-only HTTP API for followers and
-  dashboards. It downloads no models and runs no inference.
-- **follower** — parses competitions itself but reads scoring results from a leader
-  validator's API instead of verifying runs. Recomputes emission weights locally
-  from the leader's `ScoringResult`s and sets its own weights.
+- **leader** — accepts signed miner submissions, verifies their benchmark and KL run
+  ids against the coordinator, evaluates them one at a time in submission order
+  against the current king (see [Overview](../../docs/Overview.md#taking-the-hill)),
+  copies each new king into the TPN HF org, sets weights, and serves the HTTP API.
+  It runs no inference; it downloads a model only to copy a new king.
+- **follower** — reads the live kings from the leader's API and sets the same weights.
 
-Both modes run the same chain-copy `weight_loop()` fallback in parallel — if a
-follower can't reach its leader, it just skips that competition's cycle and keeps
-submitting stake-weighted consensus weights from chain until the leader is reachable
-again.
+Both modes pay each live competition's `emission_weight` to its king, burn the rest
+to uid 0, and fall back to stake-weighted consensus weights from chain when no
+competition is live (or, for a follower, when the leader is unreachable).
 
 ## Persistence
 
-All validator state (scored competitions and — leader-only — full scoring
-history and weights history) lives in a single SQLite file:
+All leader state (competitions and their versions, submissions, run verifications,
+king history) lives in one SQLite file:
 
 ```
 ~/.tpn/validator-storage/validator.db      # POSIX
 %APPDATA%/tpn/validator-storage/validator.db  # Windows
 ```
 
-`python main.py --clean` wipes it before starting.
+A commit/reveal-era database is moved aside to `validator.v1.db` on first start.
+`python main.py --clean` wipes the database before starting.
 
 ## Configuration
-
-### Common (both modes)
 
 ```
 VALIDATOR_MODE=leader              # "leader" | "follower"
@@ -39,131 +35,109 @@ VALIDATOR_MODE=leader              # "leader" | "follower"
 ### Leader mode
 
 ```
-LEADER_API_HOST=0.0.0.0
+LEADER_API_HOST=127.0.0.1         # default; the proxy reaches it on loopback
 LEADER_API_PORT=9200
+SUBMIT_RATE_PER_MINUTE=5           # signed submissions per hotkey per minute
+ADMIN_API_KEY=                     # enables the admin write endpoints
+ADMIN_SIGNERS=                     # ss58 addresses allowed to use the /admin page
+HF_KING_ORG=                       # HF org new kings are copied into (with HF_KING_TOKEN)
+HF_KING_TOKEN=                     # write token for HF_KING_ORG
 ```
 
-```
-ADMIN_API_KEY=                     # required to enable POST /v1/competitions
-```
+Run the leader's API behind a reverse proxy (HTTPS): submissions can carry HF
+tokens and admin calls a bearer token. Everything except the admin writes is public.
+The API and health server listen on `127.0.0.1` by default; set `LEADER_API_HOST` /
+`VALIDATOR_HEALTH_HOST` to `0.0.0.0` only when the proxy runs on another host or container.
 
-Run the leader's API behind a reverse proxy (HTTPS). The read endpoints
-(`/v1/follower/*`, `/v1/state/*`, `GET /v1/competitions*`) have no auth — treat them
-as public read access. `POST /v1/competitions` is bearer-token gated
-(`Authorization: Bearer <ADMIN_API_KEY>`) and **must** be served over HTTPS in any
-real deployment — a bearer token sent over plain HTTP is sniffable in transit.
-Generate the key once with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
-and store it as a deploy secret. Leaving `ADMIN_API_KEY` unset disables the write
-endpoint (503), it does not make it public.
+Rate limits are split between the two: the leader limits submissions per signed
+hotkey (a proxy can't see it), and the proxy should limit requests per client IP,
+which the leader can't see behind it. A reasonable start is 10 req/s per IP with a
+burst of 20 on `/v1/*`, and 1 req/s on `POST /v1/submissions` and `/v1/admin/*`.
+The leader's database (pending submissions' HF tokens) is created owner-only (0600).
+Generate the key once with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+Leaving `ADMIN_API_KEY` unset disables the admin writes (503), it does not make them public.
 
 ### Follower mode
 
 ```
 LEADER_VALIDATOR_URL=https://val0.trueperformancenetwork.com   # required
-FOLLOWER_POLL_INTERVAL=60
 ```
 
 ## Leader API
 
-`GET /v1/follower/scoring-results?competition_id=X`
-Final scoring results for one competition. This is what followers poll to set
-weights. `competition_id` is required — 400 without it.
+### Miners
 
-```json
-{
-  "results": [
-    {"competition_id": "tpn-001", "hotkey": "5F...", "final_score": -812345,
-     "measured_memory_kb": 812345, "finalized_at": 1756100000.0}
-  ],
-  "scored_status": "scored"
-}
-```
+`GET /v1/head` → `{"block", "time_ms", "receiver"}`. `receiver` is the leader's
+hotkey, which a signed request must name.
 
-`results` is empty until the competition reaches stage `finalized`, so followers
-never see partial rankings. `scored_status` is `null` before scoring starts, then
-one of `scored`, `failed_no_reveals`, `failed_no_participants`, or
-`failed_stage1_infra`. An empty `results` with a `failed_*` status means the leader
-gave up and no weights will ever be published for that competition.
+`POST /v1/submissions` — a `MinerSubmission` (plus optional `hf_token`) signed with
+bittensor `btauth/1` headers by the miner's hotkey, receiver = the leader, signed at
+most 60 s before it arrives (the `/admin` page gets 300 s). Refused with 429 and
+`Retry-After` past `SUBMIT_RATE_PER_MINUTE` signed attempts per hotkey per minute,
+refused ones included. Otherwise refused synchronously when the hotkey is not registered (403), the version does not exist
+(404) or is not live (409), a required run is missing or the file is not readable at
+that revision with the given token (422), the hotkey already has a pending
+submission, or the same sha256 was already submitted to this version (409); 503 when
+HuggingFace can't be reached. `submitted_block` is read just before the insert.
+→ `202 {"submission_id", "submitted_block"}`.
 
-`GET /v1/state/competitions/{competition_id}`
-Full detail for a competition: revealed candidates with their status and failure
-reasons, benchmark results, scoring results, and weights history. Superset of the
-follower endpoints — dashboards should use this instead of stitching
-`/v1/follower/*` calls together. 404 if no competition with that id exists.
+`GET /v1/submissions/{id}` — status (`pending`, `rejected`, `evaluated`, `king`),
+`failure_reason`, scores and per-run verification results. Never the token. A rejected
+submission shows only hotkey, repo and reason: its run ids are hidden, here and in
+`/v1/state`.
 
-`GET /v1/state/status`
-Leader's task/loop status (same shape as `get_validator_status()`).
+### Followers and dashboards
 
-`GET /v1/state/weights-history?competition_id=X`
-Past weight submissions for a competition.
+`GET /v1/follower/kings` → `{"block", "kings": [{"competition_id", "version",
+"emission_weight", "king_hotkey"}]}` for every live version. `king_hotkey` is
+the seed king's `hotkey`, or `null` for a seed king without one or an empty hill: a
+`null` share burns.
 
-`GET /v1/competitions`
-All competitions. `?active=true&block=N` filters to active ones at block `N`
-(current chain block if `block` omitted). This is what followers, the miner CLI,
-and dashboards should read competition config from. 400 if `block` is not a
-non-negative integer.
+`GET /v1/state/competitions/{id}[?version=N][&limit=N][&before=ID]` — the spec, all
+version numbers, `paused_at`, the king history and that version's submissions, newest
+first: `limit` per page (default 100, max 500), next page with `before=<next_before>`.
 
-`GET /v1/competitions/{competition_id}`
-Single competition spec. 404 if not found.
+`GET /v1/state/status` — validator status.
 
-`POST /v1/competitions` (requires `Authorization: Bearer <ADMIN_API_KEY>`)
-Create or update (upsert by `id`) one competition. Body is a full `CompetitionSpec`
-JSON object — validated the same way as `competitions/*.json` was before this moved
-off GitHub. 401 on missing/invalid token, 503 if `ADMIN_API_KEY` isn't set, 422 on a
-spec that fails validation. 413 on a body over 256 KB.
+`GET /v1/competitions[?active=true[&block=N]]`, `GET /v1/competitions/{id}[?version=N]`
+— specs. `active=true` lists live versions only.
 
-`DELETE /v1/competitions/{competition_id}` (requires `Authorization: Bearer <ADMIN_API_KEY>`)
-Remove one competition spec — intended for an id pushed by mistake, before anything
-has been scored against it. 404 if not found, 401/503 on auth as above.
+### Admin (`Authorization: Bearer <ADMIN_API_KEY>`)
 
-Refuses with 409 once the competition has scoring state (reveals, run verifications,
-scoring results, weights, or a scoring stage), because those tables key off
-`competition_id` with no foreign key — dropping the spec would leave their rows
-unreachable but still present. Append `?force=true` to delete the spec anyway;
-the scoring rows for that id are left in place.
+`POST /v1/competitions` — create a new competition (version 1). `start_block` must
+be in the future; the id is up to 64 letters, digits, `.`, `_` or single `-` (it
+names the king copies' HF repos). 409 if the id exists. Version numbers are never
+reused, even after a forced delete.
 
-`POST /v1/competitions/{competition_id}/reset-scoring` (requires `Authorization: Bearer <ADMIN_API_KEY>`)
-Clear scoring state so the competition re-runs from stage 1. For a competition that
-gave up on a transient failure — `failed_stage1_infra` (coordinator unreachable, chain
-scan failed), `failed_no_reveals`, or `failed_no_participants` — while its scoring
-window is still open. Without this the only recovery was `--clean`, which wipes every
-competition's history.
+A spec may carry a `seed_king`: the team's model to beat, in the same shape as a
+submission (`repository`, `file`, `file_sha256`, `huggingface_revision`, `runs`),
+plus an optional payout `hotkey` (any ss58 prefix, stored as the metagraph shows it).
+It is verified when the version is created, exactly like a miner submission, and
+its file must be readable without a token (public repo); otherwise nothing is
+stored (422, or 503 if the coordinator is unreachable). It becomes the version's
+first king, dated `start_block`, and is never copied. Until a miner takes the hill its
+share is paid to `hotkey`, or burned without one or while that hotkey is unregistered. To change it
+before go-live, delete the version and create it again.
 
-Deletes that competition's `revealed_candidates`, `benchmark_results`,
-`scoring_results`, and its `scored_competitions` row, and reports
-the per-table counts. **Weights history is preserved** — it stays as an audit
-trail of what was already set on chain.
+`POST /v1/competitions/{id}/versions` — body `{"spec": {...}, "close_previous": bool}`.
+Adds the next version (the number is assigned) with a new hill: empty, or its own `seed_king`. If the previous
+version would still be live at the new `start_block`, `close_previous: true` closes it
+there; otherwise 409. At most one version of a competition is ever live.
 
-**There is no override.** A reset is allowed only when both hold:
+`POST /v1/competitions/{id}/close[?version=N]` — body `{"end_block": N}`. Closes a
+version at `N`, which may not be in the past and can only move an existing end earlier.
 
-- The competition's stage is `stage1_ranking` (including a competition that has not
-  been touched yet), `failed_no_reveals`, `failed_no_participants`, or
-  `failed_stage1_infra`. A competition in `finalized` is refused with 409 — it
-  already had weights computed and published from its result.
-- Its scoring window is still open (`current_block < scoring_end_block`). Refused with
-  409 once closed, since no further reveals can arrive and a re-run cannot produce new
-  results.
+`POST /v1/competitions/{id}/pause`, `/resume` `[?version=N]` — stop and restart
+evaluation of one version. Submissions keep queuing while paused and weights keep
+being paid. Idempotent.
 
-404 if not found, 503 if the current block can't be read to check the window.
+`DELETE /v1/competitions/{id}[?version=N][&force=true]` — remove one version's spec.
+409 when miners have submitted to it, unless `force=true` (their submissions are left
+in place). The seed king goes with the spec.
 
-After a reset the leader picks the competition up on its next loop tick; no restart
-needed.
+### Admin page
 
-`POST /v1/competitions/{competition_id}/pause` (requires `Authorization: Bearer <ADMIN_API_KEY>`)
-`POST /v1/competitions/{competition_id}/resume` (requires `Authorization: Bearer <ADMIN_API_KEY>`)
-
-Halt the leader's scoring loop for one competition, and start it again — for stopping
-a competition mid-flight without losing its state.
-
-Pause stops only the leader's per-tick scoring work for that
-competition. Weights already recorded keep distributing, followers are unaffected, and
-block-based phases keep advancing — a long pause can run a competition past its
-`scoring_end_block`, and the next unpaused tick then finalizes it with whatever was
-scored.
-
-Takes effect at the next tick boundary; work already in flight finishes. A competition
-mid-scoring restarts its scoring pass from the beginning on the next tick.
-
-Both routes are idempotent. 404 if not found. Pause returns 409 once a competition has
-finished scoring; resume has no such guard. `reset-scoring` clears the flag along with
-the rest of the row. `paused_at` is exposed on `GET /v1/state/competitions/{id}`.
+`GET /admin` serves a page for creating competitions, signed with a wallet extension by
+an address in `ADMIN_SIGNERS` (`POST /v1/admin/competitions`). Create-only: it cannot
+overwrite, close or delete anything. Disabled (404 / 503) when `ADMIN_SIGNERS` is empty.
+`scripts/admin_page_dev.py` runs it locally without a chain.

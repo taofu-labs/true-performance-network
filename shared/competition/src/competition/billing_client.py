@@ -1,8 +1,8 @@
 """
 Miner-side client for the benchmark service's billing API.
 
-Miners run their own benchmarks and commit the resulting coordinator run ids on
-chain. This client drives the quote -> submit -> poll flow with a billing API
+Miners run their own benchmarks and submit the resulting coordinator run ids to
+the leader validator. This client drives the quote -> submit -> poll flow with a billing API
 key (`bapi_...`), issued from the benchmark service's Tokens page.
 
 Billing keys are scoped to `/api/v1` only: they cannot call the coordinator
@@ -17,7 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Optional
 
 import requests
 from loguru import logger
@@ -60,15 +60,15 @@ class Order:
     charged_cents: int = 0
     requires_admin_review: bool = False
     # Present once the coordinator has accepted the work. This is the value the
-    # miner commits on chain — not the order id.
+    # miner submits — not the order id.
     run_id: Optional[str] = None
     short_id: Optional[str] = None
     run_status: Optional[str] = None
     failure_reason: Optional[str] = None
 
     @property
-    def commit_id(self) -> Optional[str]:
-        """Run id to put on chain. Prefers the short id — it costs less payload."""
+    def run_ref(self) -> Optional[str]:
+        """Run id to submit. Prefers the short id (r123)."""
         return self.short_id or self.run_id
 
     @property
@@ -111,16 +111,6 @@ class BillingClient:
             return resp.json()
         except ValueError as e:
             raise BillingError("benchmark service returned a non-JSON response", code="bad_response") from e
-
-    # ── Capabilities ──────────────────────────────────────────────────────
-
-    def capabilities(self) -> dict:
-        """Supported benchmarks, engines and model formats."""
-        return self._call("GET", "/capabilities")
-
-    def account(self) -> dict:
-        """Current session/account, including available credit."""
-        return self._call("GET", "/me")
 
     # ── Quote / submit / poll ─────────────────────────────────────────────
 
@@ -212,7 +202,7 @@ class BillingClient:
         delay = 1.0
         while True:
             order = self.order_status(order_id)
-            if order.commit_id:
+            if order.run_ref:
                 return order
             if order.is_terminal:
                 raise BillingError(
@@ -239,10 +229,10 @@ def build_request(
     fluid_epoch_id: Optional[str] = None,
 ) -> dict:
     """
-    Build a benchmark request pinned to exactly the artifact a miner commits.
+    Build a benchmark request pinned to exactly the artifact a miner submits.
 
-    Validators verify the run's repo, revision and file against the on-chain
-    commit, so all three must be the committed ones — a run against `main`, or
+    The leader verifies the run's repo, revision and file against the
+    submission, so all three must be the submitted ones — a run against `main`, or
     against a different .gguf in the same repo, scores 0.0. Same for the Fluid
     epoch a competition pins: the coordinator's `fluid_knowledge:<epoch_id>`
     selector runs exactly that epoch instead of whatever is latest.

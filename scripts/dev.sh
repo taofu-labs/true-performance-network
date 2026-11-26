@@ -31,7 +31,7 @@ if ! curl -sf http://localhost:9100/health >/dev/null 2>&1; then
 fi
 
 echo "==> Seed Competitions..."
-ADMIN_API_KEY=localnet-dev-key uv run scripts/push_competition.py --leader-url http://localhost:9200 competitions/localnet/tpn-localnet.json
+ADMIN_API_KEY=localnet-dev-key uv run scripts/push_competition.py --leader-url http://localhost:9200 --start-in 10 competitions/localnet/tpn-localnet.json
 
 echo "==> Validator running (pid $VALIDATOR_PID). Ctrl+C to stop."
 wait "$VALIDATOR_PID"

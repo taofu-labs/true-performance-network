@@ -1,6 +1,6 @@
 """
 Upload a GGUF model to a private HuggingFace repo.
-Step 1 of the miner workflow — done before commit.
+Step 1 of the miner workflow — done before benchmark and submit.
 """
 import hashlib
 import typer
@@ -17,7 +17,7 @@ console = Console()
 def upload(
     gguf_path: Path = typer.Argument(..., help="Path to your .gguf file"),
     repo_name: str = typer.Option(..., "--repo", "-r", help="HF repo name (e.g. my-model-q4)"),
-    coldkey: str = typer.Option(..., "--coldkey", "-w", help="Bittensor coldkey name"),
+    coldkey: str = typer.Option(..., "--wallet", "--coldkey", "-w", help="Bittensor wallet name"),
     hotkey_name: str = typer.Option("default", "--hotkey", help="Hotkey name"),
     competition_id: str = typer.Option(..., "--competition", "-c", help="Competition ID (e.g. tpn-001)"),
 ):
@@ -47,6 +47,10 @@ def upload(
     file_sha256 = _sha256(gguf_path)
 
     cfg = load_competition_config(coldkey, hotkey_name, competition_id)
+    if (cfg.get("file_sha256"), cfg.get("huggingface_revision")) != (file_sha256, revision):
+        # Runs measured the previous upload; submitting them would only get rejected.
+        cfg.pop("runs", None)
+        cfg.pop("submission_id", None)
     cfg.update({
         "repository": repo_id,
         "file": gguf_path.name,
@@ -61,7 +65,7 @@ def upload(
         f"File:    [dim]{gguf_path.name}[/dim]\n"
         f"Rev:     [dim]{revision}[/dim]\n"
         f"SHA256:  [dim]{file_sha256}[/dim]\n\n"
-        f"[dim]Next step: run `tpn commit --wallet {coldkey} --hotkey {hotkey_name} --competition {competition_id}`[/dim]",
+        f"[dim]Next step: run `tpn benchmark`, then `tpn submit --wallet {coldkey} --hotkey {hotkey_name} --competition {competition_id}`[/dim]",
         title="Upload Complete",
         border_style="green",
     ))

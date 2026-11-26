@@ -1,27 +1,18 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "tpn-localnet",
   "name": "TPN Localnet Dev Competition",
-  "description": "Local development competition. Block numbers adjusted for localnet.",
+  "description": "Local development competition. Push with --start-in so it goes live a few blocks after the push.",
 
-  "start_block": 0,
-  "commit_end_block": 100,
-  "scoring_end_block": 1200,
-  "reveal_grace_blocks": 10,
-
-  "competition_type": "benchmark_floor",
-
-  "top_n": 2,
-  "emission_distribution": [0.60, 0.40],
+  "competition_type": "memory_gated",
   "emission_weight": 0.5,
-  "distribution_blocks": 10000,
 
   "benchmarks": [
     { "name": "mmlu",      "min_score": 0.60 },
     { "name": "hellaswag", "min_score": 0.55 }
   ],
 
-  "model_requirements": {
-    "format": "gguf"
-  }
+  "min_improvement": 0.01,
+  "improvement_decay_blocks": 300,
+  "king_private_blocks": 50
 }

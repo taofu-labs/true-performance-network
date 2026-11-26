@@ -1,17 +1,22 @@
 import asyncio
 import time
-from typing import Optional
 
 import bittensor as bt
+import requests
 import numpy as np
 from loguru import logger
 
 from common import settings as common_settings
 from common.chain import current_block as get_current_block, get_subtensor, get_wallet
+from competition import king_repo
+from competition.benchmark_client import model_card
+from competition.king_repo import KingRepoAccessError
 from validator.validator_health import HealthServerMixin
 from validator.api import LeaderApiMixin
 from validator import settings as validator_settings
 from validator import store
+
+KING_COPY_ATTEMPTS = 3
 
 
 class Validator(HealthServerMixin, LeaderApiMixin):
@@ -71,337 +76,152 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             self._coordinator = make_coordinator()
         return self._coordinator
 
-    def _get_active_competitions(self, current_block: int):
-        """Active competitions from this validator's own source of truth.
-
-        Leader reads its local SQLite store directly (it owns the data).
-        Follower fetches from the leader's public /v1/competitions API.
-        """
+    def _started_specs(self, current_block: int):
+        """Every version that has gone live. A closed one is still evaluated: what was
+        submitted while it was live is decided, even if it now pays nothing."""
         from common.models.competition import CompetitionSpec
-
-        if self.mode == "leader":
-            specs = [CompetitionSpec.model_validate(s) for s in store.list_competitions(self._db)]
-            return [s for s in specs if s.is_active(current_block)]
-
-        from competition.leader_config_client import get_active_competitions
-        return get_active_competitions(
-            base_url=validator_settings.LEADER_VALIDATOR_URL, current_block=current_block
-        )
+        specs = [CompetitionSpec.model_validate(s) for s in store.list_competitions(self._db)]
+        return [s for s in specs if s.start_block <= current_block]
 
     async def _leader_loop(self):
-        """Leader loop — scans chain, scores models, persists results, sets weights."""
+        """Leader loop — evaluates queued submissions in submission order, crowning kings."""
         logger.info(f"🔄 Starting leader loop for {self.hotkey[:8]}")
 
         while True:
             try:
-                current_block = get_current_block(self.subtensor)
-                self.metagraph = self.subtensor.subnets.metagraph(common_settings.NETUID)
-
-                from common.models.competition import CompetitionPhase
-
-                specs = self._get_active_competitions(current_block)
-
-                if not specs:
-                    logger.info("No active competitions. Sleeping.")
-                    continue
-
-                for spec in specs:
-                    phase = spec.phase(current_block)
-
-                    if phase == CompetitionPhase.COMPLETE:
+                current_block = await asyncio.to_thread(get_current_block, self.subtensor)
+                self.metagraph = await asyncio.to_thread(self.subtensor.subnets.metagraph, common_settings.NETUID)
+                for spec in self._started_specs(current_block):
+                    if store.paused_at(self._db, spec.id, spec.version):
+                        logger.info(f"{spec.id} v{spec.version}: paused — not evaluating")
                         continue
-
-                    remaining = spec.blocks_until_next_phase(current_block)
-                    logger.info(f"Block {current_block} | {spec.id} | {phase.value} | {remaining} blocks left")
-
-                    if phase == CompetitionPhase.OPEN:
-                        logger.debug(f"OPEN phase — waiting for commit_end_block {spec.commit_end_block}")
-
-                    elif phase == CompetitionPhase.REVEALING:
-                        logger.debug(f"REVEALING phase — waiting for reveal grace to end at {spec.scoring_starts_at()}")
-
-                    # DISTRIBUTING is included so a validator that was down
-                    # across the scoring boundary still scores the competition
-                    # instead of skipping it for good.
-                    elif phase in (CompetitionPhase.SCORING, CompetitionPhase.DISTRIBUTING):
-                        if store.is_scored(self._db, spec.id):
-                            continue
-                        if store.is_paused(self._db, spec.id):
-                            logger.info(f"{spec.id}: paused — skipping scoring tick")
-                            continue
-                        await self.run_stage_1(spec)
-
+                    await self.evaluate_pending(spec, current_block)
+                await self.publish_due_kings(current_block)
             except Exception as e:
                 logger.exception(f"Leader loop error: {e}")
             finally:
                 await asyncio.sleep(validator_settings.VALIDATOR_LOOP_INTERVAL)
 
-    async def _follower_loop(self):
-        """Follower loop — parses competitions, reads scoring results from the leader, sets weights."""
-        logger.info(f"🔄 Starting follower loop for {self.hotkey[:8]} (leader={validator_settings.LEADER_VALIDATOR_URL})")
+    async def evaluate_pending(self, spec, current_block: int) -> None:
+        """Evaluate this version's pending submissions oldest first, each against the
+        king it faces at that point. Stops at a coordinator outage so order holds."""
+        from common.models.submission import MinerSubmission
+        from competition.scoring import Standing, dethrones, improvement, required_improvement
+        from validator.scorer import evaluate_submission, record_runs
 
-        while True:
-            try:
-                self.metagraph = self.subtensor.subnets.metagraph(common_settings.NETUID)
-
-                from common.models.competition import CompetitionPhase
-                from competition.scoring import compute_emission_weights
-                from common.models.submission import ScoringResult
-
-                current_block = get_current_block(self.subtensor)
-                specs = self._get_active_competitions(current_block)
-
-                for spec in specs:
-                    phase = spec.phase(current_block)
-                    if phase not in (CompetitionPhase.SCORING, CompetitionPhase.DISTRIBUTING, CompetitionPhase.COMPLETE):
-                        continue
-
-                    results, scored_status = self._leader_client.get_scoring_results(spec.id)
-                    if not results:
-                        if scored_status in ("failed_no_reveals", "failed_no_participants", "failed_stage1_infra"):
-                            if not store.is_scored(self._db, spec.id):
-                                logger.warning(f"{spec.id}: leader gave up ({scored_status}) — marking scored, no weights")
-                                store.mark_scored(self._db, spec.id, status=scored_status)
-                        else:
-                            logger.debug(f"{spec.id}: no scoring results from leader yet")
-                        continue
-
-                    ranked = sorted(
-                        [ScoringResult(**r) for r in results],
-                        key=lambda r: r.final_score,
-                        reverse=True,
-                    )
-                    hotkey_weights = compute_emission_weights(ranked, spec.emission_distribution)
-                    if not any(w > 0 for w in hotkey_weights.values()):
-                        logger.warning(f"{spec.id}: leader published results but no non-zero weights — retrying next tick")
-                        continue
-
-                    if hotkey_weights == store.latest_weights_for_competition(self._db, spec.id):
-                        continue
-
-                    logger.info(f"{spec.id}: following leader — weights: "
-                                f"{[(k[:8], v) for k, v in hotkey_weights.items() if v > 0]}")
-                    store.record_weights(self._db, spec.id, hotkey_weights)
-                    store.mark_scored(self._db, spec.id)
-
-            except Exception as e:
-                logger.exception(f"Follower loop error: {e}")
-            finally:
-                await asyncio.sleep(validator_settings.FOLLOWER_POLL_INTERVAL)
-
-    async def run_stage_1(self, spec) -> None:
-        from validator.chain_scanner import scan_reveals
-        from validator.scorer import dedup_winner, finalize_candidate, verify_all_candidates
-        from competition.scoring import sort_by_verified_scores
-
-        logger.info(f"🏆 Stage 1 (reveal/verify/rank) for {spec.id}")
-
-        try:
-            reveals = scan_reveals(self.subtensor, spec)
-        except Exception as e:
-            self._bump_stage1_or_fail(spec.id, f"scan_reveals failed: {e}")
-            return
-
-        logger.debug(f"scan_reveals returned {len(reveals)} reveal(s): {list(reveals.keys())}")
-        if not reveals:
-            logger.warning(f"{spec.id}: no valid reveals — terminal, no reveals will ever arrive after commit window close")
-            store.mark_scored(self._db, spec.id, status="failed_no_reveals")
-            return
-
-        registered = set(self.metagraph.hotkeys)
-        reveals = {hk: sub for hk, sub in reveals.items() if hk in registered}
-        if not reveals:
-            logger.warning(f"{spec.id}: no reveals from registered hotkeys — terminal")
-            store.mark_scored(self._db, spec.id, status="failed_no_reveals")
-            return
-
-        seen_hashes: dict[str, tuple[str, int]] = {}
-        dedup_losers: dict[str, tuple[str, int]] = {}
-        for hotkey, (submission, block) in sorted(reveals.items(), key=lambda kv: kv[1][1]):
-            loser = dedup_winner(seen_hashes, hotkey, submission.file_sha256, block)
-            if loser is not None:
-                dedup_losers[hotkey] = loser
-            else:
-                displaced = seen_hashes.get(submission.file_sha256)
-                if displaced is not None:
-                    dedup_losers[displaced[0]] = (hotkey, block)
-                seen_hashes[submission.file_sha256] = (hotkey, block)
-
-        dedup_failed: dict[str, str] = {}
-        for hotkey, (winner_hotkey, winner_block) in dedup_losers.items():
-            submission, block = reveals[hotkey]
-            dedup_failed[hotkey] = (
-                f"duplicate file_sha256={submission.file_sha256[:12]} — earlier reveal by "
-                f"{winner_hotkey[:12]} at block {winner_block} (this reveal at block {block})"
-            )
-            logger.info(f"{hotkey[:12]} failed stage 1 — dedup loss")
-
-        eligible = {hk: v for hk, v in reveals.items() if hk not in dedup_failed}
-        if not eligible:
-            logger.warning(f"{spec.id}: no reveals left after dedup filtering — terminal")
-            store.mark_scored(self._db, spec.id, status="failed_no_participants")
-            return
-
-        try:
-            coordinator = self._get_coordinator()
-            available = await asyncio.to_thread(coordinator.list_benchmarks)
-            missing = {t.name for t in spec.benchmarks} - available
-            if missing:
-                self._bump_stage1_or_fail(spec.id, f"coordinator missing benchmarks {missing}")
+        coordinator = self._get_coordinator()
+        for row in store.submissions_for_competition(self._db, spec.id, spec.version, status="pending"):
+            submission = MinerSubmission.model_validate_json(row["submission_json"])
+            ev = await asyncio.to_thread(evaluate_submission, submission, spec, coordinator)
+            if ev.retry:
+                logger.warning(f"{spec.id} v{spec.version}: submission {row['id']} retried next tick — {ev.reason}")
                 return
-        except Exception as e:
-            self._bump_stage1_or_fail(spec.id, f"cannot reach coordinator: {e}")
-            return
+            record_runs(self._db, row["id"], submission, ev.runs)
+            if not ev.ok:
+                logger.info(f"{spec.id}: submission {row['id']} rejected — {ev.reason}")
+                store.set_submission_result(self._db, row["id"], "rejected", ev.reason,
+                                            measured_memory_kb=ev.measured_memory_kb, verified_scores=ev.scores)
+                continue
 
-        eligible_submissions = {hk: sub for hk, (sub, _block) in eligible.items()}
+            challenger = Standing(ev.final_score, ev.measured_memory_kb, row["submitted_block"])
+            kings = [Standing(k["final_score"], k["measured_memory_kb"], k["submitted_block"])
+                     for k in store.kings_for_competition(self._db, spec.id, spec.version)[-2:]]
+            king = kings[-1] if kings else None
+            previous = kings[-2] if len(kings) == 2 else None
+            if not dethrones(challenger, king, previous, spec):
+                needed = required_improvement(king, previous, challenger.submitted_block, spec)
+                reason = f"needed {needed:.2%} over the king, got {improvement(challenger, king, spec):.2%}"
+                logger.info(f"{spec.id}: submission {row['id']} evaluated, king holds — {reason}")
+                store.set_submission_result(self._db, row["id"], "evaluated", reason, ev.final_score,
+                                            ev.measured_memory_kb, ev.scores)
+                continue
 
-        # Fetch and verify every miner-supplied run id, then rank on the scores
-        # that survived verification. A rejected run contributes 0.0, so a
-        # candidate that fails everything still appears here and is rejected by
-        # the competition's floors rather than vanishing without a record.
-        try:
-            verified = await asyncio.to_thread(
-                verify_all_candidates,
-                self._db, spec.id, eligible_submissions, spec, coordinator,
-                validator_settings.SCORING_QUEUE_CONCURRENCY,
-            )
-        except Exception as e:
-            self._bump_stage1_or_fail(spec.id, f"run verification failed: {e}")
-            return
+            try:
+                copy_repo = await self._copy_king(spec, row, submission, ev)
+            except KingRepoAccessError as e:
+                logger.info(f"{spec.id}: submission {row['id']} would be king but its model is unreadable — {e}")
+                store.set_submission_result(self._db, row["id"], "rejected", str(e), ev.final_score,
+                                            ev.measured_memory_kb, ev.scores)
+                continue
+            except Exception as e:
+                # ponytail: attempt count is in memory, so a restart grants another KING_COPY_ATTEMPTS.
+                failures = self.__dict__.setdefault("_copy_failures", {})
+                failures[row["id"]] = failures.get(row["id"], 0) + 1
+                if failures[row["id"]] < KING_COPY_ATTEMPTS:
+                    logger.warning(f"{spec.id} v{spec.version}: copying king {row['id']} failed "
+                                   f"({failures[row['id']]}/{KING_COPY_ATTEMPTS}), retry next tick — {e}")
+                    return
+                logger.warning(f"{spec.id} v{spec.version}: copying king {row['id']} failed "
+                               f"{KING_COPY_ATTEMPTS} times, rejecting — {e}")
+                store.set_submission_result(self._db, row["id"], "rejected",
+                                            f"copying the model failed {KING_COPY_ATTEMPTS} times",
+                                            ev.final_score, ev.measured_memory_kb, ev.scores)
+                failures.pop(row["id"])
+                continue
+            store.set_submission_result(self._db, row["id"], "evaluated", None, ev.final_score,
+                                        ev.measured_memory_kb, ev.scores)
+            store.crown(self._db, row["id"], crowned_block=current_block, copy_repo=copy_repo,
+                        publish_at_block=current_block + spec.king_private_blocks if copy_repo else None)
+            logger.info(f"👑 {spec.id} v{spec.version}: submission {row['id']} from {row['hotkey'][:8]} "
+                        f"is king (score={ev.final_score:.6f}, memory={ev.measured_memory_kb:,}KB)")
 
-        verified_scores = {hk: v.scores for hk, v in verified.items()}
-        memory_kb = {hk: v.measured_memory_kb for hk, v in verified.items()}
-        ranked_candidates = sort_by_verified_scores(
-            eligible_submissions, verified_scores, spec, memory_kb,
+    async def _copy_king(self, spec, row, submission, ev) -> str | None:
+        """Copy a would-be king into HF_KING_ORG, private. None when copies are off."""
+        if not validator_settings.HF_KING_ORG:
+            return None
+        # Count earlier copies, not hotkeys: a seed king may have a payout hotkey but is never copied.
+        winner = 1 + sum(1 for k in store.kings_for_competition(self._db, spec.id, spec.version) if k["copy_repo"])
+        dest = king_repo.dest_repo(validator_settings.HF_KING_ORG, spec.id, spec.version, winner)
+        card = model_card(spec.id, spec.version, submission.repository, submission.huggingface_revision,
+                          submission.file, ev.scores, ev.measured_memory_kb, row["hotkey"])
+        await asyncio.to_thread(
+            king_repo.copy_king, submission.repository, submission.file, submission.huggingface_revision,
+            submission.file_sha256, store.get_hf_token(self._db, row["id"]), dest, card,
+            validator_settings.HF_KING_TOKEN,
         )
-        logger.debug(f"Ranked candidates by verified score: {[hk[:12] for hk, _ in ranked_candidates]}")
+        return dest
 
-        candidates = [
-            {
-                "hotkey": hotkey,
-                "rank": rank,
-                "submission_json": submission.model_dump_json(),
-                "reveal_block": reveals[hotkey][1],
-                "status": "standby",
-                "verified_scores": verified_scores.get(hotkey, {}),
-                "measured_memory_kb": memory_kb.get(hotkey, 0),
-            }
-            for rank, (hotkey, submission) in enumerate(ranked_candidates)
-        ] + [
-            {
-                "hotkey": hotkey,
-                "rank": -1,
-                "submission_json": reveals[hotkey][0].model_dump_json(),
-                "reveal_block": reveals[hotkey][1],
-                "status": "failed",
-                "failure_reason": reason,
-            }
-            for hotkey, reason in dedup_failed.items()
-        ]
+    async def publish_due_kings(self, current_block: int) -> None:
+        """Make king copies public once their private window ends, dethroned or not."""
+        for king in store.kings_due_for_publish(self._db, current_block):
+            try:
+                await asyncio.to_thread(king_repo.publish, king["copy_repo"], validator_settings.HF_KING_TOKEN)
+            except Exception as e:
+                logger.warning(f"Publishing {king['copy_repo']} failed, retry next tick — {e}")
+                continue
+            store.mark_published(self._db, king["id"])
+            logger.info(f"📢 Published king copy {king['copy_repo']}")
 
-        try:
-            store.insert_revealed_candidates(self._db, spec.id, candidates)
-        except Exception as e:
-            self._bump_stage1_or_fail(spec.id, f"failed to persist revealed_candidates: {e}")
-            return
-
-        logger.info(f"{spec.id}: ranked {len(ranked_candidates)} candidate(s), "
-                    f"{len(dedup_failed)} failed stage-1 filters")
-
-        # Finalize every candidate in rank order so none is left in standby.
-        # Every number comes from the runs just verified, so this is pure
-        # bookkeeping. A candidate that fails its floors or the memory cap is
-        # failed and the next-ranked one moves up. Payout stays capped at top_n:
-        # shares go by position and emission_distribution has exactly top_n
-        # entries, so anyone scored past it is recorded but paid 0.
-        scored = 0
-        for hotkey, _submission in ranked_candidates:
-            if await asyncio.to_thread(
-                finalize_candidate, self._db, spec.id, hotkey, spec, verified[hotkey],
-            ):
-                scored += 1
-
-        logger.info(f"{spec.id}: scored {scored} candidate(s), "
-                    f"{min(scored, spec.top_n)}/{spec.top_n} payable")
-        self._finalize_stage_3(spec)
-
-    def _bump_stage1_or_fail(self, competition_id: str, reason: str) -> None:
-        attempts = store.bump_stage1_attempts(self._db, competition_id)
-        if attempts >= store.STAGE1_MAX_ATTEMPTS:
-            logger.error(f"{competition_id}: stage 1 giving up after {attempts} attempts — {reason}")
-            store.mark_scored(self._db, competition_id, status="failed_stage1_infra")
-        else:
-            logger.warning(f"{competition_id}: stage 1 infra failure, attempt {attempts}/{store.STAGE1_MAX_ATTEMPTS} — {reason}")
-
-    def _finalize_stage_3(self, spec) -> None:
-        from competition.scoring import compute_emission_weights
-        from common.models.submission import ScoringResult
-
-        cid = spec.id
-        results = store.scoring_results_for_competition(self._db, cid)
-        ranked = sorted(
-            (ScoringResult(hotkey=r["hotkey"], competition_id=cid,
-                           final_score=r["final_score"], measured_memory_kb=r["measured_memory_kb"])
-             for r in results),
-            key=lambda r: r.final_score, reverse=True,
-        )
-
-        if not ranked:
-            logger.warning(f"{cid}: no candidate was scored — terminal, no weights will be published")
-            store.mark_scored(self._db, cid, status="failed_no_participants")
-            return
-
-        hotkey_weights = compute_emission_weights(ranked, spec.emission_distribution)
-        logger.debug(f"{cid}: final ranking: {[(r.hotkey[:12], r.final_score) for r in ranked]}")
-        logger.debug(f"{cid}: emission weights: {hotkey_weights}")
-
-        store.record_weights(self._db, cid, hotkey_weights)
-        store.mark_scored(self._db, cid, status="scored")
-        logger.info(f"{cid}: weights computed: {[(k[:8], v) for k, v in hotkey_weights.items() if v > 0]}")
+    async def _live_kings(self, current_block: int) -> list[dict]:
+        """Leader reads its own store; a follower asks the leader, so both pay the same kings."""
+        if self.mode == "leader":
+            return store.live_kings(self._db, current_block)
+        return await asyncio.to_thread(self._leader_client.get_kings)
 
     async def _compute_and_set_aggregate_weights(self, current_block: int) -> bool:
         """
-        Find every competition currently in its post-scoring distribution
-        window, sum their recorded per-hotkey weights (scaled by each
-        competition's emission_weight), and push the result to chain.
-
-        Returns True if weights were set (at least one competition was
-        distributing), False if there was nothing to distribute this tick
-        (caller should fall back to copy_weights_from_chain in that case).
+        Pay each live competition's emission_weight to its king and push the
+        result to chain. Returns False when no competition is live (caller falls
+        back to copy_weights_from_chain).
         """
         from competition.scoring import aggregate_competition_weights
 
-        specs = self._get_active_competitions(current_block)
-        distributing = []
-        for spec in specs:
-            if not spec.is_distributing(current_block):
-                continue
-            weights = store.latest_weights_for_competition(self._db, spec.id)
-            if weights is None:
-                logger.warning(f"{spec.id} is distributing but has no recorded weights yet — skipping")
-                continue
-            distributing.append((spec, weights))
-
-        if not distributing:
+        kings = await self._live_kings(current_block)
+        if not kings:
             return False
 
-        registered = set(self.metagraph.hotkeys)
-        hotkey_weights = aggregate_competition_weights(distributing, registered)
-
+        hotkey_weights = aggregate_competition_weights(
+            [(k["emission_weight"], k["king_hotkey"]) for k in kings], set(self.metagraph.hotkeys),
+        )
         hotkey_to_uid = {hk: uid for uid, hk in enumerate(self.metagraph.hotkeys)}
-        uid_weights = {hotkey_to_uid[hk]: w for hk, w in hotkey_weights.items() if hk in hotkey_to_uid}
-
-        if not uid_weights:
-            return False
-
-        logger.info(f"Aggregated weights across {len(distributing)} competitions: "
-                    f"{[(k[:8], round(v, 4)) for k, v in hotkey_weights.items() if v > 0]}")
+        uid_weights = {hotkey_to_uid[hk]: w for hk, w in hotkey_weights.items()}
+        logger.info(f"Kings of {len(kings)} live competitions: "
+                    f"{[(k['competition_id'], (k['king_hotkey'] or 'none')[:8]) for k in kings]}")
 
         # bt.set_weights only rescales among submitted uids — it never tops up
-        # a shortfall on its own, so any unallocated share must be burned to
-        # uid 0 explicitly or the miners present silently inherit it.
-        total = sum(uid_weights.values())
-        remainder = 1.0 - total
+        # a shortfall on its own, so any unallocated share (seed kings, empty
+        # hills, deregistered kings) must be burned to uid 0 explicitly.
+        remainder = 1.0 - sum(uid_weights.values())
         if remainder > 1e-9:
             uid_weights[0] = uid_weights.get(0, 0.0) + remainder
             logger.info(f"Burning unallocated weight {remainder:.4f} to uid 0")
@@ -410,9 +230,8 @@ class Validator(HealthServerMixin, LeaderApiMixin):
         return True
 
     async def weight_loop(self):
-        """Weight loop — pushes aggregated competition weights to chain, falling
-        back to copying weights from other validators when nothing is currently
-        distributing."""
+        """Weight loop — pays live kings, falling back to copying weights from
+        other validators when no competition is live."""
         loop_count = 0
         logger.info(f"🔄 Starting weight loop for validator {self.hotkey[:8]}")
 
@@ -420,20 +239,23 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             loop_count += 1
             try:
                 logger.debug(f"Weight loop iteration {loop_count} starting")
-                self.metagraph = self.subtensor.subnets.metagraph(common_settings.NETUID)
-                current_block = get_current_block(self.subtensor)
+                self.metagraph = await asyncio.to_thread(self.subtensor.subnets.metagraph, common_settings.NETUID)
+                current_block = await asyncio.to_thread(get_current_block, self.subtensor)
 
                 distributed = await self._compute_and_set_aggregate_weights(current_block)
                 if not distributed:
-                    logger.debug("No competitions currently distributing — falling back to copy_weights_from_chain")
-                    await self.set_weights(weights=self.copy_weights_from_chain())
+                    logger.debug("No live competitions — falling back to copy_weights_from_chain")
+                    await self.set_weights(weights=await asyncio.to_thread(self.copy_weights_from_chain))
 
                 logger.debug(f"Weight loop iteration {loop_count} completed successfully")
 
             except Exception as e:
-                logger.exception(f"Error in weight loop iteration {loop_count}: {e}")
+                if isinstance(e, requests.RequestException):  # follower: leader unreachable
+                    logger.warning(f"Leader unreachable, copying weights from chain: {e}")
+                else:
+                    logger.exception(f"Error in weight loop iteration {loop_count}: {e}")
                 try:
-                    await self.set_weights(weights=self.copy_weights_from_chain())
+                    await self.set_weights(weights=await asyncio.to_thread(self.copy_weights_from_chain))
                 except Exception:
                     pass
 
@@ -480,123 +302,35 @@ class Validator(HealthServerMixin, LeaderApiMixin):
         if self.mode == "leader":
             await self._start_leader_api()
 
-        scoring_loop = self._leader_loop if self.mode == "leader" else self._follower_loop
-
-        # Task management state
-        self._weight_task = None
-        self._validator_task = None
-        task_restart_count = {"weight_loop": 0, "validator_loop": 0}
+        loops = {"weight_loop": self.weight_loop}
+        if self.mode == "leader":
+            loops["leader_loop"] = self._leader_loop
+        self._tasks: dict[str, asyncio.Task] = {}
+        restarts = {name: 0 for name in loops}
         max_restarts = 10
-        restart_delay = 5
-        status_log_interval = 300
-        last_status_log = 0
 
-        # Main task monitoring loop
+        # The loops run forever; a finished task means it crashed. Restart it,
+        # and give up (exit, so the supervisor restarts us) after max_restarts.
         while True:
-            try:
-                current_time = time.time()
-
-                # Log task status periodically
-                if current_time - last_status_log > status_log_interval:
-                    self._log_task_status(
-                        weight_task=self._weight_task,
-                        validator_task=self._validator_task,
-                        task_restart_count=task_restart_count,
-                    )
-                    last_status_log = current_time
-
-                # Create tasks if they don't exist or have completed/failed
-                if self._weight_task is None or self._weight_task.done():
-                    if self._weight_task is not None and self._weight_task.done():
-                        try:
-                            self._weight_task.result()
-                            logger.info("Weight loop task completed normally")
-                        except Exception as e:
-                            logger.exception(f"❌ Weight loop task failed: {e}")
-                            task_restart_count["weight_loop"] += 1
-
-                            if task_restart_count["weight_loop"] >= max_restarts:
-                                logger.critical(f"Weight loop has failed {max_restarts} times, giving up")
-                                raise Exception(f"Weight loop exceeded maximum restart attempts ({max_restarts})")
-
-                    logger.info(
-                        f"🔄 Starting/restarting weight loop task (attempt {task_restart_count['weight_loop'] + 1})"
-                    )
-                    self._weight_task = asyncio.create_task(self.weight_loop())
-
-                if self._validator_task is None or self._validator_task.done():
-                    if self._validator_task is not None and self._validator_task.done():
-                        try:
-                            self._validator_task.result()
-                            logger.info("Validator loop task completed normally")
-                        except Exception as e:
-                            logger.exception(f"❌ Validator loop task failed: {e}")
-                            task_restart_count["validator_loop"] += 1
-
-                            if task_restart_count["validator_loop"] >= max_restarts:
-                                logger.critical(f"Validator loop has failed {max_restarts} times, giving up")
-                                raise Exception(f"Validator loop exceeded maximum restart attempts ({max_restarts})")
-
-                    logger.info(
-                        f"🔄 Starting/restarting validator loop task (attempt {task_restart_count['validator_loop'] + 1})"
-                    )
-                    self._validator_task = asyncio.create_task(scoring_loop())
-
-                # Wait for either task to complete (indicating failure since they run forever)
-                logger.debug("🔍 Monitoring tasks for failures...")
-                done, pending = await asyncio.wait(
-                    [self._weight_task, self._validator_task], return_when=asyncio.FIRST_COMPLETED
-                )
-
-                for task in done:
-                    if task == self._weight_task:
-                        logger.warning("⚠️ Weight loop task completed unexpectedly")
-                    elif task == self._validator_task:
-                        logger.warning("⚠️ Validator loop task completed unexpectedly")
-
-                if restart_delay > 0:
-                    logger.info(f"⏳ Waiting {restart_delay} seconds before restarting failed tasks...")
-                    await asyncio.sleep(restart_delay)
-
-            except Exception as e:
-                logger.exception(f"Critical error in validator task manager: {e}")
-
-                if self._weight_task and not self._weight_task.done():
-                    self._weight_task.cancel()
-                    try:
-                        await self._weight_task
-                    except asyncio.CancelledError:
-                        pass
-
-                if self._validator_task and not self._validator_task.done():
-                    self._validator_task.cancel()
-                    try:
-                        await self._validator_task
-                    except asyncio.CancelledError:
-                        pass
-
-                self._weight_task = None
-                self._validator_task = None
-
-                await asyncio.sleep(10)
+            for name, loop in loops.items():
+                task = self._tasks.get(name)
+                if task is not None and task.done():
+                    error = None if task.cancelled() else task.exception()
+                    logger.opt(exception=error).error(f"❌ {name} stopped: {error!r}")
+                    restarts[name] += 1
+                    if restarts[name] >= max_restarts:
+                        raise RuntimeError(f"{name} exceeded {max_restarts} restarts") from error
+                if task is None or task.done():
+                    logger.info(f"🔄 Starting {name} (restarts: {restarts[name]})")
+                    self._tasks[name] = asyncio.create_task(loop())
+            await asyncio.wait(self._tasks.values(), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.sleep(5)
 
     async def set_weights(self, weights: dict[int, float]):
         """Sets the validator weights to the metagraph hotkeys."""
         logger.info("Attempting to set weights to Bittensor.")
         if not common_settings.BITTENSOR:
             logger.warning("Bittensor is not enabled, skipping weight submission")
-            return
-
-        if not hasattr(self, "wallet") or not self.wallet:
-            logger.warning("Wallet not initialized, skipping weight submission")
-            return
-
-        if not hasattr(self, "subtensor") or not self.subtensor:
-            logger.warning("Subtensor not initialized, skipping weight submission")
-            return
-
-        if not hasattr(self, "metagraph") or not self.metagraph:
-            logger.warning("Metagraph not initialized, skipping weight submission")
             return
 
         if not weights:
@@ -619,13 +353,26 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             logger.info(f"Setting weights for {len(weight_dict)} miners")
             logger.debug(f"Weight details: {weight_dict}")
 
-            result = bt.set_weights(
-                int(common_settings.NETUID),
-                weight_dict,
-                wallet=self.wallet,
-                network=common_settings.NETWORK,
-                version_key=common_settings.__SPEC_VERSION__,
-            )
+            # The pool now and then drops a weights extrinsic on revalidation ("Extrinsic
+            # invalid"); it never landed, so one retry a block later is safe. If it did
+            # land, the SDK's rate-limit preflight refuses the retry.
+            for attempt in (1, 2):
+                try:
+                    # Waits for finalization (tens of seconds on mainnet): off the event loop.
+                    result = await asyncio.to_thread(
+                        bt.set_weights,
+                        int(common_settings.NETUID),
+                        weight_dict,
+                        wallet=self.wallet,
+                        network=common_settings.NETWORK,
+                        version_key=common_settings.__SPEC_VERSION__,
+                    )
+                    break
+                except bt.ChainError as e:
+                    if attempt == 2 or "extrinsic invalid" not in str(e).lower():
+                        raise
+                    logger.warning(f"Weights extrinsic dropped ({e}), retrying in 12s")
+                    await asyncio.sleep(12)
 
             if result.success:
                 logger.success("Successfully submitted weights to Bittensor.")
@@ -672,35 +419,6 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             "uptime": time.time() - self._last_heartbeat if self._last_heartbeat > 0 else 0,
         }
 
-        for prefix, task in (("weight_task", self._weight_task if hasattr(self, "_weight_task") else None),
-                             ("validator_task", self._validator_task if hasattr(self, "_validator_task") else None)):
-            if task:
-                status[f"{prefix}_running"] = not task.done()
-                status[f"{prefix}_cancelled"] = task.cancelled()
-            else:
-                status[f"{prefix}_running"] = False
-
+        for name, task in getattr(self, "_tasks", {}).items():
+            status[f"{name}_running"] = not task.done()
         return status
-
-    def _log_task_status(self, weight_task: asyncio.Task, validator_task: asyncio.Task, task_restart_count: dict):
-        """Log the current status of both tasks for debugging."""
-        def _state(task: Optional[asyncio.Task]) -> str:
-            if not task:
-                return "None"
-            if task.cancelled():
-                return "Cancelled"
-            if task.done():
-                return "Done/Failed"
-            return "Running"
-
-        logger.info(
-            f"📊 Task Status - Weight: {_state(weight_task)} (restarts: {task_restart_count['weight_loop']}), "
-            f"Validator: {_state(validator_task)} (restarts: {task_restart_count['validator_loop']})"
-        )
-
-
-if __name__ == "__main__":
-    gradient_validator = Validator(
-        coldkey=validator_settings.WALLET_COLDKEY, wallet_hotkey=validator_settings.WALLET_HOTKEY
-    )
-    asyncio.run(gradient_validator.run_validator())

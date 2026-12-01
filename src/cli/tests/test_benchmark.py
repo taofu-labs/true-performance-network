@@ -4,7 +4,6 @@
 The money path is what matters here: the miner must see the full bill before
 anything is spent, and run ids already paid for must never be lost.
 """
-import json
 
 from typer.testing import CliRunner
 
@@ -32,16 +31,15 @@ class FakeResponse:
 
 def stub_leader(monkeypatch, benchmarks=("mmlu", "gsm8k"), **extra):
     comp = {
-        "id": "comp-a", "name": "comp-a", "start_block": 0, "commit_end_block": 100,
-        "scoring_end_block": 200, "emission_distribution": [1.0], "top_n": 1,
-        "benchmarks": [{"name": n, "min_score": 0.5} for n in benchmarks],
+        "id": "comp-a", "name": "comp-a", "start_block": 0, "benchmarks": [{"name": n, "min_score": 0.5} for n in benchmarks],
     }
     comp.update(extra)
     leader_config_client._cache.clear()
     leader_config_client._cache_time.clear()
     monkeypatch.setattr(
         leader_config_client.requests, "get",
-        lambda url, timeout: FakeResponse({"competitions": [comp]}),
+        lambda url, timeout: FakeResponse({"block": 5, "receiver": "5leader"} if url.endswith("/v1/head")
+                                          else {"competitions": [comp]}),
     )
 
 
@@ -203,9 +201,9 @@ def test_runs_every_competition_benchmark_and_saves_run_ids(monkeypatch, tmp_pat
     assert saved_runs(tmp_path) == [{"b": "mmlu", "r": "r1"}, {"b": "gsm8k", "r": "r2"}]
 
 
-def test_requests_pin_the_committed_repo_revision_and_file(monkeypatch, tmp_path):
-    """These three fields are exactly what the validator verifies, so a run
-    produced here must always bind to the commit."""
+def test_requests_pin_the_submitted_repo_revision_and_file(monkeypatch, tmp_path):
+    """These three fields are exactly what the leader verifies, so a run
+    produced here must always bind to the upload."""
     stub_leader(monkeypatch, benchmarks=("mmlu",))
     write_upload_config(monkeypatch, tmp_path)
     client = install_client(monkeypatch, FakeBillingClient())
@@ -223,7 +221,7 @@ def test_force_price_skips_quoting(monkeypatch, tmp_path):
     write_upload_config(monkeypatch, tmp_path)
     client = install_client(monkeypatch, FakeBillingClient())
 
-    result = invoke("--api-key", "bapi_x", "--force-price")
+    result = invoke("--api-key", "bapi_x", "--force-price", "--yes")
     assert result.exit_code == 0
     assert client.quoted == []
     assert len(client.submitted) == 1
@@ -334,7 +332,7 @@ def test_kl_check_is_billed_through_the_comparison_endpoints(monkeypatch, tmp_pa
     assert client.quote_paths.count("/benchmarks/quote") == 2
 
 
-def test_kl_request_pins_the_base_the_corpus_and_the_committed_file(monkeypatch, tmp_path):
+def test_kl_request_pins_the_base_the_corpus_and_the_uploaded_file(monkeypatch, tmp_path):
     stub_leader(monkeypatch, **KL_FIELDS)
     write_upload_config(monkeypatch, tmp_path, file="model-Q4_K_M.gguf")
     client = FakeBillingClient()
@@ -390,25 +388,8 @@ def test_no_kl_check_when_the_competition_has_no_corpus(monkeypatch, tmp_path):
     assert "kl" not in {r["b"] for r in saved_runs(tmp_path)}
 
 
-def test_refuses_a_kl_competition_that_pins_no_base(monkeypatch, tmp_path):
-    """CompetitionSpec now refuses kl_corpus_id without model_repo, so such a
-    competition never parses and the CLI cannot resolve it at all. The miner
-    gets a clear "not found" rather than paying for an unverifiable KL run.
-
-    The guard inside `benchmark` stays as defence in depth — it is what catches
-    a spec that reaches the CLI some other way.
-    """
-    stub_leader(monkeypatch, kl_corpus_id="corpus-000002")
-    write_upload_config(monkeypatch, tmp_path)
-    install_client(monkeypatch, FakeBillingClient())
-
-    result = invoke("--api-key", "bapi_x", "--yes")
-    assert result.exit_code == 1
-    assert "comp-a" in result.stdout
-
-
 def test_runs_a_kl_competition_that_pins_a_base(monkeypatch, tmp_path):
-    """The same competition, correctly configured, reaches the KL run."""
+    """A KL competition adds the comparison run."""
     stub_leader(monkeypatch, kl_corpus_id="corpus-000002", model_repo="Qwen/Qwen2.5-0.5B-Instruct")
     write_upload_config(monkeypatch, tmp_path)
     client = FakeBillingClient()

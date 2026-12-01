@@ -1,13 +1,14 @@
 """
 Repo-id validation.
 
-The regex gates `check_repo_public`, so anything it rejects is reported to the
-miner as "repo not publicly accessible" — a misleading message for a valid
-repo. It originally excluded dots, which rejected most modern model repos.
+The regex gates `check_file_readable`, so anything it rejects is reported to the
+miner as "not readable" — a misleading message for a valid repo. It originally
+excluded dots, which rejected most modern model repos.
 """
 import pytest
 
-from competition.model_store import _validate_repo_id, check_repo_public
+from competition import model_store
+from competition.model_store import _validate_repo_id
 
 
 @pytest.mark.parametrize("repo_id", [
@@ -46,22 +47,27 @@ def test_rejects_path_traversal(repo_id):
     assert _validate_repo_id(repo_id) is False
 
 
-def test_check_repo_public_rejects_invalid_id_without_network(monkeypatch):
-    """A malformed id must fail closed, before any HTTP request."""
-    import competition.model_store as model_store
-
-    def explode(*a, **k):
-        raise AssertionError("must not make a request for an invalid repo id")
-    monkeypatch.setattr(model_store.requests, "head", explode)
-
-    assert check_repo_public("user/../etc") is False
+def test_check_file_readable_never_falls_back_to_the_leaders_own_login(monkeypatch):
+    tokens = []
+    monkeypatch.setattr(model_store, "file_exists", lambda repo, f, revision, token: tokens.append(token) or True)
+    assert model_store.check_file_readable("user/repo", "m.gguf", "b" * 40)
+    assert model_store.check_file_readable("user/repo", "m.gguf", "b" * 40, "hf_x")
+    assert not model_store.check_file_readable("../x", "m.gguf", "b" * 40, "hf_x")
+    assert tokens == [False, "hf_x"]
 
 
-def test_check_repo_public_network_error_is_not_public(monkeypatch):
-    import competition.model_store as model_store
+def test_check_file_readable_tells_a_missing_file_from_an_outage(monkeypatch):
+    import requests
+    from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
 
-    def boom(*a, **k):
-        raise RuntimeError("connection reset")
-    monkeypatch.setattr(model_store.requests, "head", boom)
-
-    assert check_repo_public("user/repo") is False
+    def raise_(e):
+        def f(*a, **k):
+            raise e
+        return f
+    response = requests.Response()
+    response.status_code = 503
+    monkeypatch.setattr(model_store, "file_exists", raise_(RepositoryNotFoundError("gone", response=response)))
+    assert not model_store.check_file_readable("user/repo", "m.gguf", "b" * 40)
+    monkeypatch.setattr(model_store, "file_exists", raise_(HfHubHTTPError("down", response=response)))
+    with pytest.raises(HfHubHTTPError):
+        model_store.check_file_readable("user/repo", "m.gguf", "b" * 40)

@@ -11,9 +11,8 @@
 
 ## Follower hardware
 
-Follower validators do not download models or benchmark submissions — and
-neither does the primary any more. They read scoring results from the primary
-validator and submit weights on chain.
+Follower validators do not download models or benchmark submissions. They read
+the live competitions' kings from the primary validator and set weights on chain.
 
 Minimum:
 
@@ -104,38 +103,45 @@ WALLET_PATH=/path/to/wallets
 ```
 
 Do not set `VALIDATOR_MODE=leader` unless you are operating the primary scoring
-validator. Running multiple leaders can produce conflicting scoring state.
+validator. Running multiple leaders can produce conflicting kings.
 
 ## Optional env vars
 
 | Variable | Default | Description |
 |---|---|---|
 | `NETWORK` | `finney` | Chain endpoint or `ws://...` |
-| `NETUID` | `65` | Subnet UID |
+| `NETUID` | `0` | Subnet UID (`65` on mainnet) |
 | `WALLET_PATH` | (bittensor default) | Override wallet directory |
 | `LAUNCH_HEALTH` | `False` | Set `True` to enable health endpoint on port 9100 |
-| `FOLLOWER_POLL_INTERVAL` | `60` | Seconds between polls of the leader's scoring results |
 | `BENCHMARK_BACKEND` | `mock` | `http` for real coordinator calls; `mock` for offline runs |
 | `COORDINATOR_BASE_URL` | `https://bench.trueperformancenetwork.com/api/coordinator` | Benchmark coordinator API. The `/api/coordinator` suffix is required — the bare host serves the Workbench frontend, whose SPA catch-all answers every API path with HTML and a 404 |
 | `COORDINATOR_API_KEY` | (unset) | Required when `BENCHMARK_BACKEND=http`. Needs ADMIN scope; a billing token (`bapi_…`) is rejected by design |
+| `LEADER_API_HOST`, `VALIDATOR_HEALTH_HOST` | `127.0.0.1` | Listen address. Keep loopback behind a local TLS proxy; `0.0.0.0` only if the proxy is elsewhere |
+| `SUBMIT_RATE_PER_MINUTE` | `5` | Leader only. Signed submissions per hotkey per minute (per-IP limits go in the proxy) |
+| `HF_KING_ORG`, `HF_KING_TOKEN` | (unset) | Leader only. HF org new kings are copied into, and a token with write access to it. Set both or neither; unset = no copies |
 
 ### Coordinator token scope (leader only)
 
-Miners run their own benchmarks and commit the resulting run ids on chain. The
-leader reads those runs back to check each one actually benchmarked the model
-the miner committed — same repo, same revision, same file.
+Miners run their own benchmarks and submit the resulting run ids to the leader.
+The leader reads those runs back to check each one actually benchmarked the
+model the miner submitted — same repo, same revision, same file.
 
 The coordinator only lets a run be read by the token that created it or by an
 **admin**-scoped token, so on the leader `COORDINATOR_API_KEY` must carry
 `admin` scope. Admin scope is service-wide — it can also cancel and retry any
 user's runs — so treat this key as a privileged credential.
 
-Followers never call the coordinator; they read finished results from the
-leader's API.
+### King copies (leader only)
 
-Competition configs and scoring results come from the primary validator API.
-Followers read them over `GET /v1/competitions` and follower scoring endpoints.
-See `src/validator/README.md` for API details and primary-validator settings.
+When a submission takes the hill, the leader downloads its `.gguf` once and
+copies it, with a model card, into `HF_KING_ORG` as a private repo named
+`tpn-<competition>-v<version>-w<n>`, the version's n-th winner. It is made public after the
+competition's `king_private_blocks`. This needs disk for one model at a time and
+the bandwidth to move it twice.
+
+Followers never call the coordinator or HuggingFace; they read the live kings
+from the leader's `GET /v1/follower/kings`. See `src/validator/README.md` for
+the API and primary-validator settings.
 
 ## Running
 
@@ -162,7 +168,7 @@ When `LAUNCH_HEALTH=True`, the validator exposes:
 GET http://0.0.0.0:9100/health
 ```
 
-Returns hotkey, registration status, and timestamp. Port configurable via `VALIDATOR_HEALTH_PORT`.
+Returns `{"status": "healthy", "timestamp": ...}`. Port configurable via `VALIDATOR_HEALTH_PORT`.
 
 ## Local state
 
@@ -171,9 +177,9 @@ The validator stores persistent state in:
 - Linux/macOS: `~/.tpn/validator-storage/`
 - Windows: `%APPDATA%/tpn/validator-storage/`
 
-This includes local scored submission history. On the primary scoring validator,
-it also includes full scoring runs and weights history. Wipe with the `--clean`
-flag on startup.
+On the primary validator this is the competitions, submissions, run
+verifications and king history. A database from the commit/reveal era is moved
+aside to `validator.v1.db` on first start. Wipe with the `--clean` flag on startup.
 
 ## pm2 management
 

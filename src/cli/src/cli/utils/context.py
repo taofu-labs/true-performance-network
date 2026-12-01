@@ -32,8 +32,23 @@ def set_context(network: str, netuid: int, leader_url: str, wallet_path: Optiona
     _ctx.block_time = block_time
 
 
+def leader_head(ctx: CLIContext) -> Optional[dict]:
+    """The leader's /v1/head ({block, receiver}), or None if it can't be reached."""
+    import requests
+    try:
+        resp = requests.get(f"{ctx.leader_url}/v1/head", timeout=10)
+        resp.raise_for_status()
+        head = resp.json()
+        return head if isinstance(head.get("block"), int) and head.get("receiver") else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
 def current_block_safe(ctx: CLIContext) -> int:
-    """Best-effort current block; returns 0 if the chain is unreachable."""
+    """Current block per the leader (what liveness is judged on), else the chain; 0 if neither."""
+    head = leader_head(ctx)
+    if head:
+        return head["block"]
     try:
         from common.chain import current_block, get_subtensor
         return current_block(get_subtensor(ctx.network))
@@ -41,13 +56,16 @@ def current_block_safe(ctx: CLIContext) -> int:
         return 0
 
 
-def resolve_competition_or_exit(ctx: CLIContext, competition_id: str):
-    """Fetch a competition spec by ID, or print an error and exit(1) if it doesn't exist."""
+def resolve_competition_or_exit(ctx: CLIContext, competition_id: str, current_block: Optional[int] = None):
+    """The competition's live version (latest if none is live), or print an error and exit(1)."""
     import typer
     from rich.console import Console
     from competition.leader_config_client import get_competition_by_id
 
-    spec = get_competition_by_id(base_url=ctx.leader_url, competition_id=competition_id)
+    if current_block is None:
+        current_block = current_block_safe(ctx)
+    spec = get_competition_by_id(base_url=ctx.leader_url, competition_id=competition_id,
+                                 current_block=current_block)
     if spec is None:
         Console().print(f"[red]Competition '{competition_id}' not found.[/red]")
         raise typer.Exit(1)

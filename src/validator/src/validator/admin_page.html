@@ -85,9 +85,6 @@
     <h2>3 · Schedule</h2>
     <div class="hint" id="tz" style="margin-bottom:12px"></div>
     <div id="schedule"></div>
-    <div class="grid">
-      <div><label for="distribution_days">Pay winners for (days after scoring ends)</label><input id="distribution_days" type="number" min="0" step="any"><div class="hint" id="distribution_hint"></div></div>
-    </div>
   </section>
 
   <section>
@@ -96,7 +93,7 @@
       <div><label for="competition_type">Type</label>
         <select id="competition_type">
           <option value="gpu_memory_ceiling">GPU memory ceiling: under memory cap, best score wins</option>
-          <option value="benchmark_floor">Benchmark floor: pass scores, lowest memory wins</option>
+          <option value="memory_gated">Memory gated: pass the score and KL gates, lowest memory wins</option>
         </select></div>
       <div id="memory_box"><label for="max_memory_gib">GPU memory cap (GiB)</label><input id="max_memory_gib" type="number" min="0" step="any"><div class="hint">GPU memory the coordinator measures loading the candidate. Not host RAM — a cap from before 4.59.0 does not transfer.</div></div>
       <div><label for="emission_weight">Share of subnet emission (%)</label><input id="emission_weight" type="number" min="0" max="100" step="any"></div>
@@ -104,30 +101,43 @@
   </section>
 
   <section>
-    <h2>5 · Rewards</h2>
-    <div id="rewards"></div>
-    <div class="actions"><button id="add_reward">+ Winner</button><span id="reward_sum" class="hint"></span></div>
-  </section>
-
-  <section>
-    <h2>6 · Benchmarks</h2>
+    <h2>5 · Benchmarks</h2>
     <div id="benchmarks"></div>
     <button id="add_benchmark">+ Benchmark</button>
     <div class="hint">fluid_knowledge needs a pinned, not-yet-revealed epoch, e.g. epoch-000002-r1.</div>
   </section>
 
   <section>
-    <h2>7 · KL check</h2>
-    <div><label for="kl_corpus_id">Platform corpus ID (blank = no KL check)</label><input id="kl_corpus_id" placeholder="corpus-000002"></div>
+    <h2>6 · KL check</h2>
+    <div class="grid">
+      <div><label for="kl_corpus_id">Platform corpus ID (blank = no KL check)</label><input id="kl_corpus_id" placeholder="corpus-000002"></div>
+      <div id="min_kl_box"><label for="min_kl_score">Minimum KL score (0–1)</label><input id="min_kl_score" type="number" min="0" max="1" step="any"></div>
+    </div>
     <div class="hint" id="kl_hint"></div>
   </section>
 
   <section>
+    <h2>7 · Seed king (optional)</h2>
+    <div class="hint" style="margin-bottom:12px">The team's model to beat, in a public HF repo, benchmarked with the runs this competition needs. It is verified when you create the competition; while it holds the hill its emission share goes to the payout hotkey, or burns if that is blank or not registered. Leave the repo blank for an empty hill.</div>
+    <div class="grid">
+      <div><label for="seed_repo">HF repo</label><input id="seed_repo" placeholder="org/model-GGUF"></div>
+      <div><label for="seed_file">File</label><input id="seed_file" placeholder="model-q4.gguf"></div>
+      <div><label for="seed_revision">Revision (commit SHA)</label><input id="seed_revision"></div>
+      <div><label for="seed_sha256">File sha256</label><input id="seed_sha256"></div>
+    </div>
+    <div style="margin-top:12px"><label for="seed_runs">Run ids</label><input id="seed_runs" placeholder="mmlu:r1234, kl:r1240"></div>
+    <div style="margin-top:12px"><label for="seed_hotkey">Payout hotkey (optional)</label><input id="seed_hotkey" placeholder="5F… (blank = burn)"></div>
+  </section>
+
+  <section>
     <details>
-      <summary>Advanced</summary>
+      <summary>Advanced: king of the hill</summary>
       <div class="grid" style="margin-top:12px">
-        <div><label for="reveal_grace_blocks">Reveal grace (blocks)</label><input id="reveal_grace_blocks" type="number" min="0"></div>
+        <div><label for="min_improvement">Minimum improvement to dethrone (%)</label><input id="min_improvement" type="number" min="0" max="99" step="any"></div>
+        <div><label for="decay_hours">Last leap decays to the minimum over (hours)</label><input id="decay_hours" type="number" min="0" step="any"></div>
+        <div><label for="private_days">King copy stays private for (days)</label><input id="private_days" type="number" min="0" step="any"></div>
       </div>
+      <div class="hint">A challenger must beat the king by max(minimum, the king's own lead over its predecessor × time left in the decay window).</div>
     </details>
   </section>
 
@@ -148,9 +158,9 @@ const SIGNED_PATH = "/v1/admin/competitions";  // path the validator sees; signe
 const $ = id => document.getElementById(id);
 
 const PRESETS = {
-  fluid:     { max_memory_gib: 11, rewards: [60, 25, 15], benchmarks: ["fluid_knowledge"] },
-  general:   { max_memory_gib: 4,  rewards: [40, 25, 20, 10, 5], benchmarks: ["mmlu", "hellaswag", "arc_challenge", "truthfulqa", "gsm8k"] },
-  reasoning: { max_memory_gib: 16, rewards: [40, 25, 20, 10, 5], benchmarks: ["ifeval", "arc_challenge", "gsm8k"] },
+  fluid:     { max_memory_gib: 11, benchmarks: ["fluid_knowledge"] },
+  general:   { max_memory_gib: 4,  benchmarks: ["mmlu", "hellaswag", "arc_challenge", "truthfulqa", "gsm8k"] },
+  reasoning: { max_memory_gib: 16, benchmarks: ["ifeval", "arc_challenge", "gsm8k"] },
 };
 
 let head = null;       // {block, time_ms, receiver, local_ms}
@@ -158,7 +168,7 @@ let accounts = [];
 
 // ── chain head & block/time conversion ─────────────────────────────
 async function loadHead() {
-  const resp = await fetch("v1/admin/head", { cache: "no-store" });
+  const resp = await fetch("v1/head", { cache: "no-store" });
   const data = await resp.json();
   if (!resp.ok) throw new Error(data.error || resp.statusText);
   head = { ...data, local_ms: Date.now() };
@@ -243,12 +253,9 @@ function dateTimePicker(onPick) {
 }
 
 // ── schedule: picker and block number stay in sync ─────────────────
-// Commits close and scoring end follow the opening time until edited by hand.
-const DAY_MS = 86400000;
 const SCHEDULE = [
-  { key: "start_block", text: "Opens (miners can start committing)" },
-  { key: "commit_end_block", text: "Commits close", follow: 5 },
-  { key: "scoring_end_block", text: "Scoring ends, payouts start", follow: 7 },
+  { key: "start_block", text: "Goes live (miners can submit)" },
+  { key: "end_block", text: "Closes (optional: blank = open-ended)", optional: true },
 ];
 function buildSchedule() {
   for (const field of SCHEDULE) {
@@ -256,61 +263,27 @@ function buildSchedule() {
     const left = el("div"), right = el("div");
     const block = el("input"); block.type = "number"; block.min = 0; block.id = field.key;
     const hint = el("div", "hint");
-    field.picker = dateTimePicker(ms => { setField(field, ms, true); update(); });
+    field.picker = dateTimePicker(ms => { setField(field, ms); update(); });
     left.append(el("label", "", field.text), field.picker.el, hint);
     right.append(el("label", "", "Block"), block);
     row.append(left, right);
     $("schedule").append(row);
     field.hint = hint;
-    field.touched = false;
     block.addEventListener("input", () => {
-      setField(field, block.value === "" || !head ? null : timeAt(+block.value), true, true);
+      setField(field, block.value === "" || !head ? null : timeAt(+block.value), true);
     });
   }
-  $("tz").textContent = `Times are in your local time zone (${Intl.DateTimeFormat().resolvedOptions().timeZone}). The block number is what gets saved. Commits close and scoring end default to 5 and 7 days after opening.`;
+  $("tz").textContent = `Times are in your local time zone (${Intl.DateTimeFormat().resolvedOptions().timeZone}). The block number is what gets saved. A closed competition stops paying its king.`;
 }
 
-function setField(field, ms, byHand, fromBlock = false) {
-  if (byHand && field.follow) field.touched = true;
+function setField(field, ms, fromBlock = false) {
   if (!fromBlock) $(field.key).value = ms == null || !head ? "" : blockAt(ms);
   field.picker.set(ms);
-  renderHint(field);
-  if (!field.follow) {
-    for (const f of SCHEDULE) if (f.follow && !f.touched) setField(f, ms == null ? null : ms + f.follow * DAY_MS, false);
-  }
-}
-
-function renderHint(field) {
   const block = $(field.key).value;
-  field.hint.replaceChildren(el("span", "", block && head ? `≈ ${utc(timeAt(+block))}${field.follow ? " · " : ""}` : ""));
-  if (!field.follow) return;
-  if (!field.touched) field.hint.append(el("span", "", `auto: ${field.follow} days after opening`));
-  else {
-    const reset = el("button", "link", `reset to ${field.follow} days after opening`);
-    reset.type = "button";
-    reset.onclick = () => {
-      field.touched = false;
-      const start = $("start_block").value;
-      setField(field, start ? timeAt(+start) + field.follow * DAY_MS : null, false);
-      update();
-    };
-    field.hint.append(reset);
-  }
+  field.hint.textContent = block && head ? `≈ ${utc(timeAt(+block))}` : "";
 }
 
 // ── repeating rows ─────────────────────────────────────────────────
-function addReward(value = "") {
-  const row = document.createElement("div");
-  row.className = "row";
-  row.innerHTML = `<div><label></label><input type="number" min="0" max="100" step="any" data-reward></div><div></div><button>Remove</button>`;
-  row.querySelector("input").value = value;
-  row.querySelector("button").onclick = () => { row.remove(); renumber(); update(); };
-  $("rewards").append(row);
-  renumber();
-}
-function renumber() {
-  [...$("rewards").children].forEach((row, i) => { row.querySelector("label").textContent = `Place ${i + 1} share (%)`; });
-}
 function addBenchmark(name = "", min = "0", epoch = "") {
   const row = document.createElement("div");
   row.className = "row bench";
@@ -328,13 +301,13 @@ function addBenchmark(name = "", min = "0", epoch = "") {
 function applyPreset(name, announce = true) {
   const p = PRESETS[name];
   document.querySelectorAll("[data-preset]").forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === name));
-  if (announce) setStatus(`Loaded ${capitalize(name)} preset: rules, rewards and benchmarks updated below.`, "good");
+  if (announce) setStatus(`Loaded ${capitalize(name)} preset: rules and benchmarks updated below.`, "good");
   $("competition_type").value = "gpu_memory_ceiling";
   $("max_memory_gib").value = p.max_memory_gib;
-  $("reveal_grace_blocks").value = 150;
   $("emission_weight").value = 25;
-  $("distribution_days").value = 7;
-  $("rewards").replaceChildren(); p.rewards.forEach(addReward);
+  $("min_improvement").value = 1;
+  $("decay_hours").value = 72;
+  $("private_days").value = 1;
   $("benchmarks").replaceChildren(); p.benchmarks.forEach(b => addBenchmark(b));
   $("kl_corpus_id").value = p.kl_corpus_id || "";
   update();
@@ -344,7 +317,6 @@ function applyPreset(name, announce = true) {
 const num = id => $(id).value.trim() === "" ? NaN : Number($(id).value);
 function buildSpec() {
   const problems = [];
-  const rewards = [...document.querySelectorAll("[data-reward]")].map(i => Number(i.value));
   const benchmarks = [...$("benchmarks").children].map(row => {
     const name = row.querySelector('[data-b="name"]').value.trim();
     const epoch = row.querySelector('[data-b="epoch"]').value.trim();
@@ -352,55 +324,65 @@ function buildSpec() {
   });
   const type = $("competition_type").value;
   const spec = {
-    schema_version: 1,
+    schema_version: 2,
     id: $("id").value.trim(),
     name: $("name").value.trim(),
     description: $("description").value.trim() || null,
     model_repo: $("model_repo").value.trim() || null,
     start_block: num("start_block"),
-    commit_end_block: num("commit_end_block"),
-    scoring_end_block: num("scoring_end_block"),
-    top_n: rewards.length,
-    emission_distribution: rewards.map(r => Math.round(r * 1e4) / 1e6),
+    end_block: $("end_block").value.trim() === "" ? null : num("end_block"),
     benchmarks,
-    model_requirements: { format: "gguf" },
-    reveal_grace_blocks: num("reveal_grace_blocks"),
     emission_weight: num("emission_weight") / 100,
-    distribution_blocks: Math.round(num("distribution_days") * BLOCKS_PER_DAY),
     competition_type: type,
     max_gpu_memory_kb: type === "gpu_memory_ceiling" ? Math.round(num("max_memory_gib") * 1048576) : null,
     kl_corpus_id: $("kl_corpus_id").value.trim() || null,
+    min_kl_score: type === "memory_gated" && $("kl_corpus_id").value.trim() ? num("min_kl_score") : null,
+    min_improvement: num("min_improvement") / 100,
+    improvement_decay_blocks: Math.round(num("decay_hours") * 3600000 / BLOCK_MS),
+    king_private_blocks: Math.round(num("private_days") * BLOCKS_PER_DAY),
+    seed_king: $("seed_repo").value.trim() ? {
+      repository: $("seed_repo").value.trim(),
+      file: $("seed_file").value.trim(),
+      huggingface_revision: $("seed_revision").value.trim(),
+      file_sha256: $("seed_sha256").value.trim(),
+      runs: $("seed_runs").value.split(",").map(r => r.trim()).filter(Boolean)
+        .map(r => ({ b: r.split(":")[0].trim(), r: (r.split(":")[1] || "").trim() })),
+      hotkey: $("seed_hotkey").value.trim() || null,
+    } : null,
   };
 
   if (!spec.id) problems.push("Enter an ID.");
   if (!spec.name) problems.push("Enter a name.");
-  for (const { key, text } of SCHEDULE) if (!Number.isInteger(spec[key])) problems.push(`Pick "${text}".`);
-  if (head && spec.start_block <= head.block) problems.push("Opening time must be in the future.");
-  if (spec.commit_end_block <= spec.start_block) problems.push("Commits must close after opening.");
-  if (spec.scoring_end_block <= spec.commit_end_block + spec.reveal_grace_blocks) problems.push("Scoring must end after commits close (plus reveal grace).");
-  const sum = rewards.reduce((a, b) => a + b, 0);
-  $("reward_sum").textContent = `Total ${+sum.toFixed(4)}%`;
-  $("reward_sum").className = Math.abs(sum - 100) <= 0.1 ? "hint good" : "hint bad";
-  if (!rewards.length) problems.push("Add at least one winner.");
-  if (Math.abs(sum - 100) > 0.1) problems.push("Reward shares must total 100%.");
+  if (!Number.isInteger(spec.start_block)) problems.push("Pick when it goes live.");
+  if (head && spec.start_block <= head.block) problems.push("Go-live time must be in the future.");
+  if (spec.end_block != null && !(spec.end_block > spec.start_block)) problems.push("It must close after it goes live.");
   if (!benchmarks.length) problems.push("Add at least one benchmark.");
   if (benchmarks.some(b => b.name === "fluid_knowledge" && !b.fluid_epoch_id)) problems.push("fluid_knowledge needs a Fluid epoch.");
   if (benchmarks.some(b => b.name === "kl")) problems.push("\"kl\" is reserved for the KL check and cannot name a benchmark.");
   if (spec.kl_corpus_id && !spec.model_repo) problems.push("A KL check needs the base model HF repo — it is what miners are compared against.");
-  if (spec.kl_corpus_id && type === "benchmark_floor") problems.push("Benchmark floor ranks on memory alone, so the KL check would be recorded but never affect rank.");
+  if (spec.min_kl_score != null && !(spec.min_kl_score > 0 && spec.min_kl_score <= 1)) problems.push("Minimum KL score must be above 0 and at most 1.");
   if (!(spec.emission_weight > 0 && spec.emission_weight <= 1)) problems.push("Emission share must be above 0 and at most 100%.");
   if (type === "gpu_memory_ceiling" && !(spec.max_gpu_memory_kb > 0)) problems.push("Enter a memory cap.");
-  if (!(spec.distribution_blocks >= 0)) problems.push("Enter how many days to pay winners.");
+  if (!(spec.min_improvement >= 0 && spec.min_improvement < 1)) problems.push("Minimum improvement must be at least 0% and below 100%.");
+  if (!(spec.improvement_decay_blocks > 0)) problems.push("The decay window must be longer than 0 hours.");
+  if (!(spec.king_private_blocks >= 0)) problems.push("Enter how many days a king copy stays private.");
+  const seed = spec.seed_king;
+  if (seed && !(seed.file && /^[0-9a-f]{7,64}$/i.test(seed.huggingface_revision) && /^[0-9a-f]{64}$/i.test(seed.file_sha256)))
+    problems.push("Seed king needs a file, a hex revision and a 64-hex sha256.");
+  if (seed && seed.runs.some(r => !r.b || !r.r)) problems.push("Seed king run ids look like mmlu:r1234, kl:r1240.");
   return { spec, problems };
 }
 
 function update() {
   $("memory_box").hidden = $("competition_type").value !== "gpu_memory_ceiling";
-  $("kl_hint").textContent = $("kl_corpus_id").value.trim()
-    ? "Miners submit a comparison run against this corpus as {\"b\":\"kl\",\"r\":\"<run id>\"}. Its P99 KL becomes a multiplier on the lowest benchmark score: identical to the base scores x1.00, a Q4_K_M about x0.86, a Q2_K about x0.27. An unverifiable run scores x0, which zeroes the final score."
-    : "No KL check: miners rank on benchmarks alone, exactly as before.";
-  const days = num("distribution_days");
-  $("distribution_hint").textContent = days >= 0 ? `${Math.round(days * BLOCKS_PER_DAY)} blocks` : "";
+  const gated = $("competition_type").value === "memory_gated";
+  const kl = $("kl_corpus_id").value.trim();
+  $("min_kl_box").hidden = !(gated && kl);
+  $("kl_hint").textContent = !kl
+    ? "No KL check: miners are judged on benchmarks alone."
+    : gated
+      ? "Miners submit a comparison run against this corpus as {\"b\":\"kl\",\"r\":\"<run id>\"}. Its KL score (x1.00 identical to the base, a Q4_K_M about x0.86, a Q2_K about x0.27) must reach the minimum."
+      : "Miners submit a comparison run against this corpus as {\"b\":\"kl\",\"r\":\"<run id>\"}. Its P99 KL becomes a multiplier on the lowest benchmark score: identical to the base scores x1.00, a Q4_K_M about x0.86, a Q2_K about x0.27.";
   const { spec, problems } = buildSpec();
   $("preview").textContent = JSON.stringify(spec, null, 2);
   const list = document.createElement("ul");
@@ -436,7 +418,7 @@ async function submit() {
   const { spec, problems } = buildSpec();
   if (problems.length) return;
   const account = accounts[$("account").value];
-  if (!confirm(`Create "${spec.name}" (${spec.id})?\nOpens at block ${spec.start_block} (≈ ${utc(timeAt(spec.start_block))}).\n\nThis cannot be edited from this page afterwards.`)) return;
+  if (!confirm(`Create "${spec.name}" (${spec.id})?\nGoes live at block ${spec.start_block} (≈ ${utc(timeAt(spec.start_block))}).\n\nThis cannot be edited from this page afterwards.`)) return;
   $("submit").disabled = true;
   try {
     setStatus("Waiting for wallet signature…");
@@ -478,7 +460,6 @@ function setStatus(text, cls = "") { $("status").textContent = text; $("status")
 buildSchedule();
 addEventListener("input", update);
 document.querySelectorAll("[data-preset]").forEach(b => { b.onclick = () => applyPreset(b.dataset.preset); });
-$("add_reward").onclick = () => { addReward(); update(); };
 $("add_benchmark").onclick = () => { addBenchmark(); update(); };
 $("connect").onclick = connect;
 $("submit").onclick = submit;

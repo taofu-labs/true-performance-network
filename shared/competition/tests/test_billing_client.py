@@ -2,7 +2,7 @@
 Miner-side billing API client.
 
 Miners pay for their own benchmark runs through the benchmark service's billing
-API. The run id this returns is what goes on chain, so the important behaviours
+API. The run id this returns is what the miner submits, so the important behaviours
 are: the right value is extracted, and money-related failures surface clearly
 rather than being swallowed.
 """
@@ -156,12 +156,12 @@ def test_unreachable_service_is_reported_as_such():
     client._session.request = boom
 
     with pytest.raises(BillingError) as exc:
-        client.capabilities()
+        client.order_status("o1")
     assert exc.value.code == "unreachable"
 
 
 # ---------------------------------------------------------------------------
-# Waiting for the run id — the value that goes on chain
+# Waiting for the run id — the value the miner submits
 # ---------------------------------------------------------------------------
 
 def test_order_status_reads_run_id_from_coordinator_status(monkeypatch):
@@ -178,9 +178,8 @@ def test_order_status_reads_run_id_from_coordinator_status(monkeypatch):
     assert order.short_id == "r1234"
 
 
-def test_commit_id_prefers_the_short_id():
-    """Short ids cost far less in a TLE-encrypted chain commitment."""
-    assert Order(id="o", status="queued", run_id="uuid-1", short_id="r5").commit_id == "r5"
+def test_run_ref_prefers_the_short_id():
+    assert Order(id="o", status="queued", run_id="uuid-1", short_id="r5").run_ref == "r5"
 
 
 def test_wait_for_run_id_polls_until_the_id_appears(monkeypatch):
@@ -199,7 +198,7 @@ def test_wait_for_run_id_polls_until_the_id_appears(monkeypatch):
 
     client.order_status = fake_status
     order = client.wait_for_run_id("o1", timeout=60)
-    assert order.commit_id == "r777"
+    assert order.run_ref == "r777"
     assert polls["n"] == 3
 
 
@@ -235,8 +234,8 @@ def test_wait_for_run_id_times_out(monkeypatch):
 # build_request
 # ---------------------------------------------------------------------------
 
-def test_build_request_pins_the_exact_committed_artifact():
-    """Validators verify repo, revision and file against the commit, so all
+def test_build_request_pins_the_exact_submitted_artifact():
+    """The leader verifies repo, revision and file against the submission, so all
     three must be pinned — a run against "main" would fail verification."""
     request = build_request("user/repo", "a" * 40, "model-Q4.gguf", "mmlu")
     assert request["huggingface_repo"] == "user/repo"

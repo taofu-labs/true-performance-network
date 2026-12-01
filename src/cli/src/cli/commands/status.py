@@ -1,10 +1,11 @@
 from typing import Optional
+import requests
 import typer
 from rich.console import Console
 from rich.panel import Panel
 from cli.utils.config import load_competition_config, identity_dir
 from cli.utils.context import get as get_ctx, current_block_safe
-from competition.leader_config_client import get_active_competitions, is_competition
+from competition.leader_config_client import get_active_competitions, get_competition_by_id
 
 console = Console()
 
@@ -17,7 +18,7 @@ def status(
     """Show your current submission status."""
     ctx = get_ctx()
 
-    if competition_id is not None and not is_competition(ctx.leader_url, competition_id):
+    if competition_id is not None and get_competition_by_id(ctx.leader_url, competition_id) is None:
         console.print(f"[red]Competition '{competition_id}' not found.[/red]")
         raise typer.Exit(1)
 
@@ -30,12 +31,7 @@ def status(
     ]
 
     for spec in active_specs:
-        phase = spec.phase(current_block)
-        remaining = spec.blocks_until_next_phase(current_block)
-        lines += [
-            f"[dim]Competition:[/dim]   {spec.name} ([dim]{spec.id}[/dim])",
-            f"[dim]Phase:[/dim]         {phase.value}  ({remaining} blocks remaining)",
-        ]
+        lines.append(f"[dim]Live:[/dim]          {spec.name} ([dim]{spec.id} v{spec.version}[/dim])")
 
     lines.append("")
 
@@ -46,14 +42,13 @@ def status(
         if cfg:
             runs_display = ", ".join(f"{r['b']}:{r['r']}" for r in (cfg.get("runs") or []))
             lines += [
-                f"[bold]Pending commit ({target_id}):[/bold]",
-                f"  Repo:         [cyan]{cfg.get('repository', '[none]')}[/cyan]",
-                f"  File:         [dim]{cfg.get('file', '[none]')}[/dim]",
-                f"  Size:         {cfg.get('file_size', 0):,} bytes",
-                f"  Runs:         {runs_display or '[none]'}",
+                f"[bold]Submission ({target_id}):[/bold]",
+                f"  Repo:         [cyan]{cfg.get('repository', 'none')}[/cyan]",
+                f"  File:         [dim]{cfg.get('file', 'none')}[/dim]",
+                f"  Runs:         {runs_display or 'none'}",
             ]
-            if cfg.get("commit_end_block"):
-                lines.append(f"  Reveals at:   block {cfg['commit_end_block']}")
+            if cfg.get("submission_id"):
+                lines.append(f"  Status:       {_submission_status(ctx.leader_url, cfg['submission_id'])}")
         else:
             lines += [
                 f"[yellow]No config found for competition {target_id}.[/yellow]",
@@ -66,3 +61,14 @@ def status(
         ]
 
     console.print(Panel("\n".join(lines), title="TPN Status", border_style="cyan"))
+
+
+def _submission_status(leader_url: str, submission_id: int) -> str:
+    try:
+        resp = requests.get(f"{leader_url}/v1/submissions/{submission_id}", timeout=10)
+        resp.raise_for_status()
+        row = resp.json()
+    except (requests.RequestException, ValueError) as e:
+        return f"[yellow]unknown, leader unreachable ({e})[/yellow]"
+    reason = f": {row['failure_reason']}" if row.get("failure_reason") else ""
+    return f"#{submission_id} {row.get('status', 'unknown')}{reason}"

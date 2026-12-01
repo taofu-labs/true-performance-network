@@ -1,11 +1,10 @@
 """
 Run a competition's benchmarks against an uploaded model.
 
-Miners benchmark their own models before committing. This drives the benchmark
+Miners benchmark their own models before submitting. This drives the benchmark
 service's billing API with an API key, then saves the resulting coordinator run
-ids into the competition config so `tpn commit` can put them on chain.
+ids into the competition config for `tpn submit`.
 """
-import os
 from typing import Optional
 
 import typer
@@ -89,12 +88,6 @@ def benchmark(
     wanted = [t.name for t in spec.benchmarks]
     epochs = {t.name: t.fluid_epoch_id for t in spec.benchmarks}
     if spec.kl_corpus_id:
-        if not spec.model_repo:
-            console.print(
-                f"[red]{competition_id} asks for a KL check but pins no base model.[/red]\n"
-                "[dim]The competition is misconfigured; ask the operator to set model_repo.[/dim]"
-            )
-            raise typer.Exit(1)
         wanted.append(KL_RUN_NAME)
     if only:
         requested = [n.strip() for n in only.split(",") if n.strip()]
@@ -111,8 +104,8 @@ def benchmark(
     todo = wanted if rerun else [n for n in wanted if n not in existing]
     if not todo:
         console.print(
-            f"[green]All benchmarks already have run ids.[/green] "
-            f"[dim]Use --rerun to run them again.[/dim]"
+            "[green]All benchmarks already have run ids.[/green] "
+            "[dim]Use --rerun to run them again.[/dim]"
         )
         _print_runs(existing, wanted)
         raise typer.Exit(0)
@@ -193,9 +186,11 @@ def benchmark(
 
         if not yes and not typer.confirm(f"Spend ${total_cents / 100:,.2f}?"):
             raise typer.Exit(0)
+    elif not yes and not typer.confirm(f"Submit {len(todo)} run(s) without a price quote?"):
+        raise typer.Exit(0)
 
     # Submit each benchmark, then wait only until the coordinator assigns a run
-    # id — not for the benchmark to finish. The id is what goes on chain.
+    # id — not for the benchmark to finish. The id is what gets submitted.
     runs = dict(existing)
     failures = []
     for name in todo:
@@ -209,8 +204,8 @@ def benchmark(
             failures.append(name)
             continue
 
-        runs[name] = order.commit_id
-        console.print(f"[green]✓[/green] {name} → [cyan]{order.commit_id}[/cyan]")
+        runs[name] = order.run_ref
+        console.print(f"[green]✓[/green] {name} → [cyan]{order.run_ref}[/cyan]")
 
         # Persist after every success: a later failure must not lose the run
         # ids already paid for.
@@ -225,9 +220,9 @@ def benchmark(
         raise typer.Exit(1)
 
     console.print(
-        "\n[dim]Benchmarks are running. Results are not needed to commit — the "
-        "run ids are.[/dim]\n"
-        f"[dim]Commit with: tpn commit -w {coldkey} -c {competition_id}[/dim]"
+        "\n[dim]Benchmarks are running. Wait for every run to complete before submitting: "
+        "an unfinished run is rejected.[/dim]\n"
+        f"[dim]Then submit with: tpn submit -w {coldkey} -c {competition_id}[/dim]"
     )
 
 

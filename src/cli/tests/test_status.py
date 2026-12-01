@@ -22,15 +22,14 @@ class FakeResponse:
 
 def stub_leader(monkeypatch):
     comp = {
-        "id": "comp-a", "name": "comp-a", "start_block": 0, "commit_end_block": 10,
-        "scoring_end_block": 20, "emission_distribution": [1.0], "top_n": 1,
-        "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
+        "id": "comp-a", "name": "comp-a", "start_block": 0, "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
     }
     leader_config_client._cache.clear()
     leader_config_client._cache_time.clear()
     monkeypatch.setattr(
         leader_config_client.requests, "get",
-        lambda url, timeout: FakeResponse({"competitions": [comp]}),
+        lambda url, timeout: FakeResponse({"block": 5, "receiver": "5leader"} if url.endswith("/v1/head")
+                                          else {"competitions": [comp]}),
     )
 
 

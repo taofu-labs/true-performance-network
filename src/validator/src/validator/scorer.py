@@ -39,6 +39,7 @@ class RunVerification:
     # the KL run carries it (it loads the submitted model against the base);
     # 0 means the run reported none.
     measured_memory_kb: int = 0
+    kl_p99: Optional[float] = None
     # The coordinator could not be asked; retry later rather than reject.
     transient: bool = False
 
@@ -69,7 +70,7 @@ def verify_run(
     benchmark_name: str,
     run_id: str,
     status: RunStatus,
-    fluid_epoch_id: Optional[str] = None,
+    settings_fingerprint: Optional[str],
 ) -> RunVerification:
     """
     Check a coordinator run really benchmarked the model this submission names.
@@ -99,8 +100,15 @@ def verify_run(
     if item and item != "completed":
         return fail(f"benchmark '{benchmark_name}' did not complete in run (status={item})")
 
-    if fluid_epoch_id and status.fluid_epoch_id != fluid_epoch_id:
-        return fail(f"run used Fluid epoch {status.fluid_epoch_id or 'none'}, competition requires {fluid_epoch_id}")
+    got = status.settings_fingerprints.get(benchmark_name)
+    if not settings_fingerprint or got != settings_fingerprint:
+        return fail(
+            f"run settings {got or 'unknown'} are not the competition's {settings_fingerprint}: "
+            "run it with `tpn benchmark`"
+        )
+
+    if status.fluid_practice:
+        return fail("run is a Fluid practice run, which cannot rank")
 
     if benchmark_name not in status.scores:
         return fail(f"run returned no score for '{benchmark_name}'")
@@ -215,6 +223,7 @@ def verify_kl_run(
         run_id=run_id,
         ok=True,
         score=multiplier,
+        kl_p99=float(quantile),
         reason=(
             f"KL P{KL_QUANTILE}={quantile:.6g} nats on {KL_PAIRING} -> x{multiplier:.4f}"
             f", {measured_bytes // 1024:,} KB GPU"
@@ -237,7 +246,7 @@ def verify_candidate_runs(
     for task in spec.benchmarks:
         results.append(_verify_one(
             task.name, run_ids.get(task.name), coordinator,
-            lambda run_id, status, task=task: verify_run(submission, task.name, run_id, status, task.fluid_epoch_id),
+            lambda run_id, status, task=task: verify_run(submission, task.name, run_id, status, task.settings_fingerprint),
         ))
     if spec.kl_corpus_id:
         results.append(_verify_one(

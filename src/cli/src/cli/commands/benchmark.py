@@ -86,7 +86,7 @@ def benchmark(
         raise typer.Exit(1)
 
     wanted = [t.name for t in spec.benchmarks]
-    epochs = {t.name: t.fluid_epoch_id for t in spec.benchmarks}
+    fingerprints = {t.name: t.settings_fingerprint for t in spec.benchmarks}
     if spec.kl_corpus_id:
         wanted.append(KL_RUN_NAME)
     if only:
@@ -131,7 +131,7 @@ def benchmark(
         return (
             build_request(
                 cfg["repository"], cfg["huggingface_revision"], cfg["file"], name,
-                fluid_epoch_id=epochs[name],
+                spec.preset.model_dump(),
             ),
             "/benchmarks/quote",
             "/benchmarks",
@@ -145,16 +145,28 @@ def benchmark(
 
     # Quote everything first so the miner sees the full bill before any spend.
     quotes = {}
-    if not force_price:
-        total_cents = 0
-        for name in todo:
-            request, quote_path, _ = request_for(name)
-            try:
-                quotes[name] = client.quote(request, huggingface_token_id=hf_token_id, path=quote_path)
-            except BillingError as e:
-                console.print(f"[red]Quote failed for {name}: {e}[/red]")
+    for name in todo:
+        if force_price and name == KL_RUN_NAME:
+            continue
+        request, quote_path, _ = request_for(name)
+        try:
+            quotes[name] = client.quote(request, huggingface_token_id=hf_token_id, path=quote_path)
+        except BillingError as e:
+            console.print(f"[red]Quote failed for {name}: {e}[/red]")
+            raise typer.Exit(1)
+        if name != KL_RUN_NAME:
+            got = quotes[name].settings_fingerprints.get(name)
+            if got != fingerprints[name]:
+                console.print(
+                    f"[red]{name} would run with settings {got or 'unknown'}, but {competition_id} "
+                    f"only accepts {fingerprints[name]}. Nothing was spent.[/red]"
+                )
+                for skipped in quotes[name].skipped_settings.get(name, []):
+                    console.print(f"[dim]  not applied to this model: {skipped}[/dim]")
                 raise typer.Exit(1)
-            total_cents += quotes[name].payable_cents
+
+    if not force_price:
+        total_cents = sum(q.payable_cents for q in quotes.values())
 
         table = Table(show_header=True, header_style="bold")
         table.add_column("Run")
@@ -196,7 +208,10 @@ def benchmark(
     for name in todo:
         request, _, submit_path = request_for(name)
         try:
-            order = client.submit(request, quotes.get(name), huggingface_token_id=hf_token_id, path=submit_path)
+            order = client.submit(
+                request, None if force_price else quotes.get(name),
+                huggingface_token_id=hf_token_id, path=submit_path,
+            )
             console.print(f"[dim]{name}: order {order.id} ({order.status}) — waiting for run id[/dim]")
             order = client.wait_for_run_id(order.id)
         except BillingError as e:

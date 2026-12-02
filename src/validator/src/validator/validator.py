@@ -9,7 +9,7 @@ from loguru import logger
 from common import settings as common_settings
 from common.chain import current_block as get_current_block, get_subtensor, get_wallet
 from competition import king_repo
-from competition.benchmark_client import model_card
+from competition.benchmark_client import king_card_overrides, king_description, model_card
 from competition.king_repo import KingRepoAccessError
 from validator.validator_health import HealthServerMixin
 from validator.api import LeaderApiMixin
@@ -172,14 +172,28 @@ class Validator(HealthServerMixin, LeaderApiMixin):
         # Count earlier copies, not hotkeys: a seed king may have a payout hotkey but is never copied.
         winner = 1 + sum(1 for k in store.kings_for_competition(self._db, spec.id, spec.version) if k["copy_repo"])
         dest = king_repo.dest_repo(validator_settings.HF_KING_ORG, spec.id, spec.version, winner)
-        card = model_card(spec.id, spec.version, submission.repository, submission.huggingface_revision,
-                          submission.file, ev.scores, ev.measured_memory_kb, row["hotkey"])
+        card = await asyncio.to_thread(self._king_card, spec, submission, ev, dest)
         await asyncio.to_thread(
             king_repo.copy_king, submission.repository, submission.file, submission.huggingface_revision,
             submission.file_sha256, store.get_hf_token(self._db, row["id"]), dest, card,
             validator_settings.HF_KING_TOKEN,
         )
         return dest
+
+    def _king_card(self, spec, submission, ev, dest) -> str:
+        kl = next((r for r in ev.runs if r.ok and r.kl_p99 is not None), None)
+        description = king_description(spec.id, spec.version, submission.repository, submission.huggingface_revision,
+                                       submission.file, ev.measured_memory_kb,
+                                       kl.kl_p99 if kl else None, kl.score if kl else None)
+        try:
+            return self._get_coordinator().model_card(
+                [r.run_id for r in ev.runs if r.ok],
+                king_card_overrides(dest, description, spec.model_repo),
+            )
+        except Exception as e:
+            logger.warning(f"{spec.id} v{spec.version}: coordinator model card for {dest} failed, "
+                           f"using the template — {e}")
+            return model_card(spec.id, spec.version, description, ev.scores)
 
     async def publish_due_kings(self, current_block: int) -> None:
         """Make king copies public once their private window ends, dethroned or not."""
@@ -198,18 +212,14 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             return store.live_kings(self._db, current_block)
         return await asyncio.to_thread(self._leader_client.get_kings)
 
-    async def _compute_and_set_aggregate_weights(self, current_block: int) -> bool:
+    async def _compute_and_set_aggregate_weights(self, current_block: int) -> None:
         """
-        Pay each live competition's emission_weight to its king and push the
-        result to chain. Returns False when no competition is live (caller falls
-        back to copy_weights_from_chain).
+        Pay each live competition's emission_weight to its king, burn the rest
+        to uid 0, and push the result to chain. No live competition burns it all.
         """
         from competition.scoring import aggregate_competition_weights
 
         kings = await self._live_kings(current_block)
-        if not kings:
-            return False
-
         hotkey_weights = aggregate_competition_weights(
             [(k["emission_weight"], k["king_hotkey"]) for k in kings], set(self.metagraph.hotkeys),
         )
@@ -227,11 +237,10 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             logger.info(f"Burning unallocated weight {remainder:.4f} to uid 0")
 
         await self.set_weights(weights=uid_weights)
-        return True
 
     async def weight_loop(self):
-        """Weight loop — pays live kings, falling back to copying weights from
-        other validators when no competition is live."""
+        """Weight loop — pays live kings and burns the rest. Copies weights from
+        chain only when the round fails (e.g. a follower can't reach the leader)."""
         loop_count = 0
         logger.info(f"🔄 Starting weight loop for validator {self.hotkey[:8]}")
 
@@ -242,10 +251,7 @@ class Validator(HealthServerMixin, LeaderApiMixin):
                 self.metagraph = await asyncio.to_thread(self.subtensor.subnets.metagraph, common_settings.NETUID)
                 current_block = await asyncio.to_thread(get_current_block, self.subtensor)
 
-                distributed = await self._compute_and_set_aggregate_weights(current_block)
-                if not distributed:
-                    logger.debug("No live competitions — falling back to copy_weights_from_chain")
-                    await self.set_weights(weights=await asyncio.to_thread(self.copy_weights_from_chain))
+                await self._compute_and_set_aggregate_weights(current_block)
 
                 logger.debug(f"Weight loop iteration {loop_count} completed successfully")
 

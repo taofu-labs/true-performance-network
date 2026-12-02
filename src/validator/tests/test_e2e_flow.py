@@ -43,6 +43,7 @@ class Coordinator:
             run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": int(run_id[1:]) / 1000},
             repo="miner/model", revision="b" * 40, model_files=["m.gguf"], benchmarks=["mmlu"],
             measured_memory_bytes=900 * 1024,
+            settings_fingerprints={"mmlu": "0123456789abcdef"},
         )
 
 
@@ -69,7 +70,7 @@ def leader(monkeypatch):
 def spec(**overrides):
     return {"id": "comp1", "name": "c", "start_block": 600,
             "competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": 10 ** 6,
-            "benchmarks": [{"name": "mmlu", "min_score": 0.5}], **overrides}
+            "preset": {"id": "comp", "version": 1}, "benchmarks": [{"name": "mmlu", "min_score": 0.5, "settings_fingerprint": "0123456789abcdef"}], **overrides}
 
 
 def payload(run_id, version=1):

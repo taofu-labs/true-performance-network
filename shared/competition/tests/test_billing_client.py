@@ -15,6 +15,8 @@ from competition.billing_client import (
     build_request,
 )
 
+PRESET = {"id": "comp", "version": 3}
+
 
 class FakeResponse:
     def __init__(self, payload, status_code=200):
@@ -75,13 +77,17 @@ def test_quote_extracts_price_and_confirmation_token(monkeypatch):
         },
         "reuse": {"eligible": False},
         "quote_confirmation_token": "signed-token",
+        "benchmark_settings": [{"benchmark": "mmlu", "settings_fingerprint": "a" * 16, "preset_fit": {
+            "applied": [], "skipped": [{"key": "context_length", "reason": "model_limit", "message": "too long"}]}}],
     }), monkeypatch)
 
-    quote = client.quote(build_request("user/repo", "a" * 40, "m.gguf", "mmlu"))
+    quote = client.quote(build_request("user/repo", "a" * 40, "m.gguf", "mmlu", PRESET))
     assert quote.charged_cents == 650
     assert quote.available_credit_cents == 5000
     assert quote.confirmation_token == "signed-token"
     assert quote.estimated_runtime_seconds == 600
+    assert quote.settings_fingerprints == {"mmlu": "a" * 16}
+    assert quote.skipped_settings == {"mmlu": ["context_length: too long"]}
 
 
 def test_quote_reports_missing_credit(monkeypatch):
@@ -234,18 +240,15 @@ def test_wait_for_run_id_times_out(monkeypatch):
 # build_request
 # ---------------------------------------------------------------------------
 
-def test_build_request_pins_the_exact_submitted_artifact():
-    """The leader verifies repo, revision and file against the submission, so all
-    three must be pinned — a run against "main" would fail verification."""
-    request = build_request("user/repo", "a" * 40, "model-Q4.gguf", "mmlu")
-    assert request["huggingface_repo"] == "user/repo"
-    assert request["huggingface_revision"] == "a" * 40
-    assert request["model_files"] == ["model-Q4.gguf"]
-    assert request["model_format"] == "gguf"
-    assert request["benchmark"] == "mmlu"
-
-
-def test_build_request_selects_pinned_fluid_epoch():
-    request = build_request("user/repo", "a" * 40, "m.gguf", "fluid_knowledge", fluid_epoch_id="epoch-000001-r7")
-    assert request["benchmark"] == "fluid_knowledge:epoch-000001-r7"
-    assert build_request("user/repo", "a" * 40, "m.gguf", "fluid_knowledge")["benchmark"] == "fluid_knowledge"
+def test_build_request_pins_the_artifact_and_sends_only_the_preset_for_settings():
+    request = build_request("user/repo", "a" * 40, "model-Q4.gguf", "mmlu", PRESET)
+    assert request == {
+        "huggingface_repo": "user/repo",
+        "huggingface_revision": "a" * 40,
+        "model_format": "gguf",
+        "model_files": ["model-Q4.gguf"],
+        "quantization": "Q4",
+        "benchmark": "mmlu",
+        "preset": {"id": "comp", "version": 3},
+    }
+    assert "quantization" not in build_request("user/repo", "a" * 40, "model.gguf", "mmlu", PRESET)

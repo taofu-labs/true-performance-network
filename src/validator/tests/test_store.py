@@ -12,7 +12,7 @@ def make_conn(tmp_path):
 
 def make_spec(version=1, **overrides) -> CompetitionSpec:
     return CompetitionSpec(**{
-        "id": "comp1", "version": version, "name": "c", "start_block": 0,
+        "id": "comp1", "version": version, "name": "c", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
         "benchmarks": [{"name": "mmlu", "min_score": 0.5}], **overrides,
     })
 

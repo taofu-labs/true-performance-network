@@ -86,6 +86,21 @@ def test_http_coordinator_poll_cache_hit_is_completed():
     assert status.scores == {"gsm8k": 0.9}
 
 
+def test_http_coordinator_model_card_publishes_and_returns_the_markdown():
+    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
+    sent = {}
+
+    def post(url, **kwargs):
+        sent.update(url=url, **kwargs)
+        return _FakeResp({"markdown": "# card", "published": True})
+    http._session.post = post
+
+    assert http.model_card(["r1", "r2"], {"name": "x"}) == "# card"
+    assert sent["url"] == "http://example.invalid/admin/model-cards"
+    assert sent["json"] == {"run_ids": ["r1", "r2"], "overrides": {"name": "x"}, "publish": True}
+    assert sent["headers"] == {"Accept": "application/json"}
+
+
 def test_http_coordinator_poll_cancelled_is_failed():
     http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
     http._session.get = lambda *a, **k: _FakeResp({"status": "cancelled"})
@@ -284,8 +299,21 @@ def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     assert status.item_status == {"mmlu": "completed", "gsm8k": "failed"}
 
 
-def test_extract_model_identity_reads_fluid_epoch():
+def test_extract_model_identity_reads_settings_fingerprints_and_practice():
     from competition.benchmark_client import _extract_model_identity
-    data = {"benchmark": "fluid_knowledge", "result": {"fluid_epoch": {"epoch_id": "epoch-000001-r7", "manifest_digest": "f" * 64}}}
-    assert _extract_model_identity(data)["fluid_epoch_id"] == "epoch-000001-r7"
-    assert _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})["fluid_epoch_id"] is None
+    data = {"benchmark": "fluid_knowledge", "quote": {
+        "settings_fingerprints": {"fluid_knowledge:epoch-000001-r7": "a" * 16},
+        "fluid_epoch": {"epoch_id": "epoch-000001-r7", "ranking_eligible": False},
+    }}
+    identity = _extract_model_identity(data)
+    assert identity["settings_fingerprints"] == {"fluid_knowledge": "a" * 16}
+    assert identity["fluid_practice"] is True
+    plain = _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})
+    assert plain["settings_fingerprints"] == {} and plain["fluid_practice"] is False
+
+def test_king_description_states_the_scored_kl_only_when_there_is_one():
+    from competition.benchmark_client import king_description
+    args = ("c1", 1, "miner/model", "b" * 40, "m.gguf", 900)
+    assert "Scored KL" not in king_description(*args)
+    assert "- Scored KL: 0.1455 nats at P99" in king_description(*args, 0.1455, 0.8646)
+    assert "(KL score 0.8646)" in king_description(*args, 0.1455, 0.8646)

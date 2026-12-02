@@ -9,10 +9,13 @@ from competition.benchmark_client import RunStatus, RunStatusCode, _extract_mode
 from validator import scorer, store
 
 
+FP = "0123456789abcdef"
+
+
 def make_spec(**overrides) -> CompetitionSpec:
     fields = dict(
-        id="comp1", name="comp1", start_block=0,
-        benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5)],
+        id="comp1", name="comp1", start_block=0, preset={"id": "comp", "version": 1},
+        benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5, settings_fingerprint=FP)],
     )
     fields.update(overrides)
     return CompetitionSpec(**fields)
@@ -45,6 +48,7 @@ def make_status(**overrides) -> RunStatus:
         benchmarks=["mmlu"],
         item_status={"mmlu": "completed"},
         measured_memory_bytes=900 * 1024,
+        settings_fingerprints={"mmlu": FP, "gsm8k": FP},
     )
     fields.update(overrides)
     return RunStatus(**fields)
@@ -73,7 +77,7 @@ class StubCoordinator:
 # ---------------------------------------------------------------------------
 
 def test_verify_run_accepts_matching_run():
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status())
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(), FP)
     assert result.ok is True
     assert result.score == 0.8
     assert result.reason == ""
@@ -82,7 +86,7 @@ def test_verify_run_accepts_matching_run():
 def test_verify_run_rejects_repo_mismatch():
     """The headline attack: benchmark one repo, commit another."""
     status = make_status(repo="attacker/strong-model")
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert result.score == 0.0
     assert "repo mismatch" in result.reason
@@ -94,13 +98,13 @@ def test_verify_run_rejects_repo_mismatch():
 def test_verify_run_repo_comparison_is_case_insensitive():
     """HF repo ids are case-insensitive; a case difference is not an attack."""
     status = make_status(repo="User/Repo")
-    assert scorer.verify_run(make_submission(), "mmlu", "r100", status).ok is True
+    assert scorer.verify_run(make_submission(), "mmlu", "r100", status, FP).ok is True
 
 
 def test_verify_run_rejects_revision_mismatch():
     """Same repo, different commit — the miner benchmarked another version."""
     status = make_status(revision="c" * 40)
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "revision mismatch" in result.reason
 
@@ -109,7 +113,7 @@ def test_verify_run_rejects_when_committed_file_not_in_run():
     """Same repo and revision, but the run loaded a different .gguf — the
     second form of the substitution attack, within one repo."""
     status = make_status(model_files=["other-model.gguf"], file_hashes={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "not among run's model files" in result.reason
     assert "other-model.gguf" in result.reason
@@ -117,7 +121,7 @@ def test_verify_run_rejects_when_committed_file_not_in_run():
 
 def test_verify_run_rejects_sha256_mismatch():
     status = make_status(file_hashes={"model.gguf": ("sha256", "f" * 64)})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "file hash mismatch" in result.reason
 
@@ -129,7 +133,7 @@ def test_verify_run_skips_hash_check_for_non_sha256_algorithms():
     real file), so a non-sha256 algorithm must skip the check, not fail the run."""
     for algorithm in ("xet", "git_blob"):
         status = make_status(file_hashes={"model.gguf": (algorithm, "not-a-sha256")})
-        result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+        result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
         assert result.ok is True, f"{algorithm} should skip the hash check"
 
 
@@ -137,7 +141,7 @@ def test_verify_run_skips_hash_check_for_non_sha256_algorithms():
 def test_verify_run_rejects_when_benchmark_not_covered_by_run():
     """A valid run for the wrong benchmark cannot be reused for this one."""
     status = make_status(benchmarks=["gsm8k"], item_status={"gsm8k": "completed"})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "does not cover benchmark" in result.reason
 
@@ -149,34 +153,26 @@ def test_verify_run_rejects_failed_benchmark_item_in_suite():
         benchmarks=["mmlu", "gsm8k"],
         item_status={"mmlu": "failed", "gsm8k": "completed"},
     )
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "did not complete in run" in result.reason
 
 
-def test_verify_run_accepts_pinned_fluid_epoch():
-    status = make_status(fluid_epoch_id="epoch-000001-r7")
-    assert scorer.verify_run(make_submission(), "mmlu", "r100", status, "epoch-000001-r7").ok is True
+def test_verify_run_rejects_other_or_missing_settings_fingerprint():
+    for fingerprints in [{"mmlu": "fedcba9876543210"}, {}]:
+        result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(settings_fingerprints=fingerprints), FP)
+        assert result.ok is False and result.score == 0.0, fingerprints
+        assert f"are not the competition's {FP}" in result.reason
 
 
-def test_verify_run_rejects_other_or_missing_fluid_epoch():
-    for epoch in ["epoch-000001-r5", None]:
-        status = make_status(fluid_epoch_id=epoch)
-        result = scorer.verify_run(make_submission(), "mmlu", "r100", status, "epoch-000001-r7")
-        assert result.ok is False and result.score == 0.0, epoch
-        assert "competition requires epoch-000001-r7" in result.reason
-
-
-def test_verify_candidate_runs_applies_spec_fluid_epoch():
-    spec = make_spec(benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5, fluid_epoch_id="epoch-000001-r7")])
-    old = StubCoordinator({"r100": make_status(fluid_epoch_id="epoch-000001-r5")})
-    [result] = scorer.verify_candidate_runs(make_submission(), spec, old)
-    assert result.ok is False
+def test_verify_run_rejects_a_fluid_practice_run():
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(fluid_practice=True), FP)
+    assert result.ok is False and "practice" in result.reason
 
 
 def test_verify_run_rejects_failed_run():
     status = make_status(status=RunStatusCode.FAILED, failure_reason="out of memory")
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "out of memory" in result.reason
 
@@ -184,7 +180,7 @@ def test_verify_run_rejects_failed_run():
 def test_verify_run_rejects_still_running_run():
     """Runs must be complete when the submission is evaluated."""
     status = make_status(status=RunStatusCode.RUNNING, scores={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "not complete" in result.reason
 
@@ -193,14 +189,14 @@ def test_verify_run_rejects_run_without_model_identity():
     """A coordinator response with no model_source cannot be bound to
     anything, so it must not be trusted by default."""
     status = make_status(repo=None)
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "no model identity" in result.reason
 
 
 def test_verify_run_rejects_completed_run_missing_the_score():
     status = make_status(scores={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, FP)
     assert result.ok is False
     assert "no score" in result.reason
 
@@ -211,8 +207,8 @@ def test_verify_run_rejects_completed_run_missing_the_score():
 
 def test_verify_candidate_runs_covers_every_spec_benchmark():
     spec = make_spec(benchmarks=[
-        BenchmarkTask(name="mmlu", min_score=0.5),
-        BenchmarkTask(name="gsm8k", min_score=0.5),
+        BenchmarkTask(name="mmlu", min_score=0.5, settings_fingerprint=FP),
+        BenchmarkTask(name="gsm8k", min_score=0.5, settings_fingerprint=FP),
     ])
     submission = make_submission(runs=[
         BenchmarkRun(b="mmlu", r="r100"),
@@ -233,8 +229,8 @@ def test_verify_candidate_runs_scores_zero_for_missing_run_id():
     """A benchmark the miner submitted no run for scores 0.0 — floors decide
     whether that is survivable, per decision 6."""
     spec = make_spec(benchmarks=[
-        BenchmarkTask(name="mmlu", min_score=0.5),
-        BenchmarkTask(name="gsm8k", min_score=0.5),
+        BenchmarkTask(name="mmlu", min_score=0.5, settings_fingerprint=FP),
+        BenchmarkTask(name="gsm8k", min_score=0.5, settings_fingerprint=FP),
     ])
     submission = make_submission(runs=[BenchmarkRun(b="mmlu", r="r100")])
     coordinator = StubCoordinator({"r100": make_status()})
@@ -364,6 +360,7 @@ def test_kl_run_verifies_and_returns_the_multiplier():
     result = verify_kl()
     assert result.ok and result.benchmark == "kl"
     assert result.score == pytest.approx(0.8646, abs=1e-4)
+    assert result.kl_p99 == 0.1455
 
 
 def test_kl_rejects_a_verifier_protocol_run():

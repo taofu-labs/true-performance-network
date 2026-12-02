@@ -16,6 +16,7 @@ from competition.billing_client import BillingError, Order, Quote
 runner = CliRunner()
 
 LEADER_URL = "http://fake-leader"
+FP = "0123456789abcdef"
 
 
 class FakeResponse:
@@ -31,7 +32,7 @@ class FakeResponse:
 
 def stub_leader(monkeypatch, benchmarks=("mmlu", "gsm8k"), **extra):
     comp = {
-        "id": "comp-a", "name": "comp-a", "start_block": 0, "benchmarks": [{"name": n, "min_score": 0.5} for n in benchmarks],
+        "id": "comp-a", "name": "comp-a", "start_block": 0, "preset": {"id": "comp", "version": 1}, "benchmarks": [{"name": n, "min_score": 0.5, "settings_fingerprint": FP} for n in benchmarks],
     }
     comp.update(extra)
     leader_config_client._cache.clear()
@@ -58,7 +59,7 @@ def make_quote(**overrides) -> Quote:
     fields = dict(
         charged_cents=650, payable_cents=650, available_credit_cents=5000,
         missing_credit_cents=0, currency="usd", review_required=False,
-        confirmation_token="tok",
+        confirmation_token="tok", settings_fingerprints={"mmlu": FP, "gsm8k": FP},
     )
     fields.update(overrides)
     return Quote(**fields)
@@ -214,17 +215,32 @@ def test_requests_pin_the_submitted_repo_revision_and_file(monkeypatch, tmp_path
     assert request["huggingface_repo"] == "user/repo"
     assert request["huggingface_revision"] == "a" * 40
     assert request["model_files"] == ["model.gguf"]
+    assert request["preset"] == {"id": "comp", "version": 1}
 
 
-def test_force_price_skips_quoting(monkeypatch, tmp_path):
+def test_force_price_still_checks_settings_but_skips_the_bill(monkeypatch, tmp_path):
     stub_leader(monkeypatch, benchmarks=("mmlu",))
     write_upload_config(monkeypatch, tmp_path)
     client = install_client(monkeypatch, FakeBillingClient())
 
     result = invoke("--api-key", "bapi_x", "--force-price", "--yes")
     assert result.exit_code == 0
-    assert client.quoted == []
+    assert len(client.quoted) == 1
     assert len(client.submitted) == 1
+
+
+def test_refuses_to_spend_when_the_quoted_settings_are_not_the_competitions(monkeypatch, tmp_path):
+    stub_leader(monkeypatch, benchmarks=("mmlu",))
+    write_upload_config(monkeypatch, tmp_path)
+    quote = make_quote(settings_fingerprints={"mmlu": "fedcba9876543210"},
+                       skipped_settings={"mmlu": ["context_length: too long"]})
+    client = install_client(monkeypatch, FakeBillingClient(quote=quote))
+
+    result = invoke("--api-key", "bapi_x", "--yes")
+    assert result.exit_code == 1
+    assert "0123456789abcdef. Nothing was spent" in result.output
+    assert "context_length: too long" in result.output
+    assert client.submitted == []
 
 
 # ---------------------------------------------------------------------------

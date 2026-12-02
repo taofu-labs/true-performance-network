@@ -22,7 +22,7 @@ class FakeResponse:
 
 def stub_leader(monkeypatch):
     comp = {
-        "id": "comp-a", "name": "comp-a", "start_block": 0, "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
+        "id": "comp-a", "name": "comp-a", "start_block": 0, "preset": {"id": "comp", "version": 1}, "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
     }
     leader_config_client._cache.clear()
     leader_config_client._cache_time.clear()

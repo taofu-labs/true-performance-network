@@ -63,6 +63,7 @@ The leader evaluates pending submissions **one at a time, in submission order**,
    - your **file** is among the run's loaded model files
    - where HF exposes an LFS sha256, it matches your `file_sha256`
    - the run covers that benchmark, the benchmark completed, and it has a score
+   - a benchmark run's **settings fingerprint** is the competition's for that benchmark, and it is not a Fluid practice run
 
    Any unverified run → **rejected**, with the reason.
 2. **Gates**: benchmark floors, a measured memory figure exists, the memory cap (`gpu_memory_ceiling`), the KL gate (`memory_gated` with `min_kl_score`), and a score above 0.
@@ -86,7 +87,7 @@ P99 on the `control_to_candidate` pairing, in nats. The control is the base conv
 
 ## Weights
 
-Every validator pays each live competition's `emission_weight` to its current king and burns the rest to uid 0: the share of a seed king without a payout hotkey, an empty hill, or a king whose hotkey has deregistered. When no competition is live, validators copy stake-weighted consensus weights from chain.
+Every validator pays each live competition's `emission_weight` to its current king and burns the rest to uid 0: the share of a seed king without a payout hotkey, an empty hill, or a king whose hotkey has deregistered. When no competition is live, everything burns to uid 0. Validators copy stake-weighted consensus weights from chain only when a weight round fails, e.g. a follower cannot reach the leader.
 
 The **leader** evaluates submissions and serves the result; **followers** read the live kings from the leader (`GET /v1/follower/kings`) and set the same weights. Neither downloads a model or runs inference to score; the leader only downloads a new king's file to copy it.
 

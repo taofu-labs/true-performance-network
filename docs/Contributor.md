@@ -102,6 +102,8 @@ served over `GET /v1/competitions` and written via the bearer-token-gated
 `POST /v1/competitions` (see `src/validator/README.md`).
 `competitions/localnet/tpn-localnet.json` is only the spec `dev.sh` pushes; the
 validator never reads this directory.
+Its `settings_fingerprint` values are placeholders: replace them with the
+fingerprints of runs made with its preset, or every localnet run is rejected.
 
 A spec cannot be edited in place. To change a competition's parameters, add its next
 version; `--close-previous` closes the live version where the new one starts, and the

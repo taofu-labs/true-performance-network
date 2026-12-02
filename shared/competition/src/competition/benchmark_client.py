@@ -116,8 +116,8 @@ class RunStatus:
     # run can be `partially_completed` with some children failed.
     benchmarks: List[str] = field(default_factory=list)
     item_status: Dict[str, str] = field(default_factory=dict)
-    # Fluid epoch the run was scored on, from the coordinator's verified result.
-    fluid_epoch_id: Optional[str] = None
+    settings_fingerprints: Dict[str, str] = field(default_factory=dict)
+    fluid_practice: bool = False
 
     # Comparison (KL) runs only; None for benchmark runs.
     comparison: Optional[dict] = None
@@ -302,8 +302,8 @@ def _extract_model_identity(data: dict) -> dict:
     }
 
     benchmarks = data.get("benchmarks") or ([data["benchmark"]] if data.get("benchmark") else [])
-    # ponytail: single-benchmark runs only; a suite nests this under result.benchmarks[], so it reads None and fails a pinned epoch.
-    fluid_epoch = (data.get("result") or {}).get("fluid_epoch") or {}
+    quote = data.get("quote") or {}
+    fingerprints = quote.get("settings_fingerprints") or {}
 
     return dict(
         repo=model.get("repo"),
@@ -313,7 +313,8 @@ def _extract_model_identity(data: dict) -> dict:
         file_hashes=file_hashes,
         benchmarks=list(benchmarks),
         item_status=item_status,
-        fluid_epoch_id=fluid_epoch.get("epoch_id"),
+        settings_fingerprints={name.split(":")[0]: value for name, value in fingerprints.items()},
+        fluid_practice=(quote.get("fluid_epoch") or {}).get("ranking_eligible") is False,
         comparison=data.get("comparison"),
         dataset=model_source.get("dataset"),
         base_repo=((model_source.get("base") or {}).get("model") or {}).get("repo"),

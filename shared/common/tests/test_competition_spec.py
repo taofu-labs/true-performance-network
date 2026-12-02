@@ -13,6 +13,7 @@ from common.models.competition import (
 def make_spec(**overrides) -> CompetitionSpec:
     fields = dict(
         id="c1", name="c1", start_block=0,
+        preset={"id": "comp", "version": 1},
         benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5)],
     )
     fields.update(overrides)

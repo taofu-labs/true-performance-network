@@ -55,6 +55,7 @@ class SeedCoordinator:
             run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": int(run_id[1:]) / 1000},
             repo="team/seed", revision="b" * 40, model_files=["m.gguf"], benchmarks=["mmlu"],
             measured_memory_bytes=900 * 1024,
+            settings_fingerprints={"mmlu": "0123456789abcdef"},
         )
 
 
@@ -65,8 +66,8 @@ def make_app(conn):
 
 
 def make_spec_json(comp_id="comp1", **overrides):
-    return {"id": comp_id, "name": "Test", "start_block": 0,
-            "benchmarks": [{"name": "mmlu", "min_score": 0.5}], **overrides}
+    return {"id": comp_id, "name": "Test", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
+            "benchmarks": [{"name": "mmlu", "min_score": 0.5, "settings_fingerprint": "0123456789abcdef"}], **overrides}
 
 
 @pytest.fixture
@@ -379,6 +380,14 @@ async def test_seed_king_is_verified_at_creation_and_crowned_without_a_copy(conn
 
 
 @pytest.mark.asyncio
+async def test_missing_fingerprints_are_taken_from_the_seed_kings_runs(conn, admin_key, readable):
+    async with TestClient(TestServer(make_app(conn))) as client:
+        spec = seeded_spec(benchmarks=[{"name": "mmlu", "min_score": 0.5}])
+        assert (await client.post("/v1/competitions", json=spec, headers=AUTH)).status == 201
+    assert store.get_competition(conn, "comp1")["benchmarks"][0]["settings_fingerprint"] == "0123456789abcdef"
+
+
+@pytest.mark.asyncio
 async def test_a_seed_king_with_a_payout_hotkey_is_paid_under_its_metagraph_address(conn, admin_key, readable):
     def with_hotkey(hotkey):
         spec = seeded_spec()
@@ -482,7 +491,7 @@ async def test_signed_create_accepts_signer_under_other_ss58_prefix(conn, monkey
     {"id": "x" * 65},
     {"benchmarks": [{"name": "mmlu", "min_score": 0.1}, {"name": "mmlu", "min_score": 0.2}]},
     {"benchmarks": [{"name": "mmlu", "min_score": 2}]},
-    {"benchmarks": [{"name": "fluid_knowledge", "min_score": 0}]},
+    {"benchmarks": [{"name": "mmlu", "min_score": 0}]},       # no fingerprint and no seed king
     {"emission_weight": float("nan")},
     {"competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": -1},
     {"kl_corpus_id": "c1", "model_repo": "a/b"},             # KL on memory_gated without a gate

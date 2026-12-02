@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "id": "tpn-localnet",
   "name": "TPN Localnet Dev Competition",
   "description": "Local development competition. Push with --start-in so it goes live a few blocks after the push.",
@@ -7,9 +7,10 @@
   "competition_type": "memory_gated",
   "emission_weight": 0.5,
 
+  "preset": { "id": "default", "version": 2 },
   "benchmarks": [
-    { "name": "mmlu",      "min_score": 0.60 },
-    { "name": "hellaswag", "min_score": 0.55 }
+    { "name": "mmlu",      "min_score": 0.60, "settings_fingerprint": "0000000000000000" },
+    { "name": "hellaswag", "min_score": 0.55, "settings_fingerprint": "0000000000000000" }
   ],
 
   "min_improvement": 0.01,

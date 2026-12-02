@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import List, Optional
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from common.models.submission import SubmittedModel
 
@@ -37,18 +37,20 @@ class CompetitionType(str, Enum):
 KL_RUN_NAME = "kl"
 
 
+class BenchmarkPreset(BaseModel):
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+    version: int = Field(ge=1)
+
+
 class BenchmarkTask(BaseModel):
     name: str
     min_score: float
-    # Fluid epoch a run must have used to count (e.g. "epoch-000001-r7"). The
-    # coordinator accepts runs on several epochs at once; scores across epochs
-    # aren't comparable. None = any epoch.
-    fluid_epoch_id: Optional[str] = None
+    settings_fingerprint: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{16}$")
 
 
 # Version 1 was commit/reveal; such a row must fail to load, not run with its
 # old fields ignored.
-SPEC_SCHEMA_VERSION = 2
+SPEC_SCHEMA_VERSION = 3
 
 
 class CompetitionSpec(BaseModel):
@@ -69,6 +71,7 @@ class CompetitionSpec(BaseModel):
     start_block: int
     end_block: Optional[int] = None
 
+    preset: BenchmarkPreset
     benchmarks: List[BenchmarkTask]
 
     emission_weight: float = 1.0  # this competition's fixed share of total network weight (0,1]

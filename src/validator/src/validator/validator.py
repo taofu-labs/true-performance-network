@@ -198,18 +198,14 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             return store.live_kings(self._db, current_block)
         return await asyncio.to_thread(self._leader_client.get_kings)
 
-    async def _compute_and_set_aggregate_weights(self, current_block: int) -> bool:
+    async def _compute_and_set_aggregate_weights(self, current_block: int) -> None:
         """
-        Pay each live competition's emission_weight to its king and push the
-        result to chain. Returns False when no competition is live (caller falls
-        back to copy_weights_from_chain).
+        Pay each live competition's emission_weight to its king, burn the rest
+        to uid 0, and push the result to chain. No live competition burns it all.
         """
         from competition.scoring import aggregate_competition_weights
 
         kings = await self._live_kings(current_block)
-        if not kings:
-            return False
-
         hotkey_weights = aggregate_competition_weights(
             [(k["emission_weight"], k["king_hotkey"]) for k in kings], set(self.metagraph.hotkeys),
         )
@@ -227,11 +223,10 @@ class Validator(HealthServerMixin, LeaderApiMixin):
             logger.info(f"Burning unallocated weight {remainder:.4f} to uid 0")
 
         await self.set_weights(weights=uid_weights)
-        return True
 
     async def weight_loop(self):
-        """Weight loop — pays live kings, falling back to copying weights from
-        other validators when no competition is live."""
+        """Weight loop — pays live kings and burns the rest. Copies weights from
+        chain only when the round fails (e.g. a follower can't reach the leader)."""
         loop_count = 0
         logger.info(f"🔄 Starting weight loop for validator {self.hotkey[:8]}")
 
@@ -242,10 +237,7 @@ class Validator(HealthServerMixin, LeaderApiMixin):
                 self.metagraph = await asyncio.to_thread(self.subtensor.subnets.metagraph, common_settings.NETUID)
                 current_block = await asyncio.to_thread(get_current_block, self.subtensor)
 
-                distributed = await self._compute_and_set_aggregate_weights(current_block)
-                if not distributed:
-                    logger.debug("No live competitions — falling back to copy_weights_from_chain")
-                    await self.set_weights(weights=await asyncio.to_thread(self.copy_weights_from_chain))
+                await self._compute_and_set_aggregate_weights(current_block)
 
                 logger.debug(f"Weight loop iteration {loop_count} completed successfully")
 

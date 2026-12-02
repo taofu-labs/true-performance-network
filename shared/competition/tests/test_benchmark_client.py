@@ -284,8 +284,14 @@ def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     assert status.item_status == {"mmlu": "completed", "gsm8k": "failed"}
 
 
-def test_extract_model_identity_reads_fluid_epoch():
+def test_extract_model_identity_reads_settings_fingerprints_and_practice():
     from competition.benchmark_client import _extract_model_identity
-    data = {"benchmark": "fluid_knowledge", "result": {"fluid_epoch": {"epoch_id": "epoch-000001-r7", "manifest_digest": "f" * 64}}}
-    assert _extract_model_identity(data)["fluid_epoch_id"] == "epoch-000001-r7"
-    assert _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})["fluid_epoch_id"] is None
+    data = {"benchmark": "fluid_knowledge", "quote": {
+        "settings_fingerprints": {"fluid_knowledge:epoch-000001-r7": "a" * 16},
+        "fluid_epoch": {"epoch_id": "epoch-000001-r7", "ranking_eligible": False},
+    }}
+    identity = _extract_model_identity(data)
+    assert identity["settings_fingerprints"] == {"fluid_knowledge": "a" * 16}
+    assert identity["fluid_practice"] is True
+    plain = _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})
+    assert plain["settings_fingerprints"] == {} and plain["fluid_practice"] is False

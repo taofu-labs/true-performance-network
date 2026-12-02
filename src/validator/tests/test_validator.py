@@ -113,8 +113,8 @@ DECAY = 72 * 3600 // 12
 
 
 def make_spec(**overrides):
-    return CompetitionSpec(**{"id": "comp1", "name": "comp1", "start_block": 0,
-                              "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
+    return CompetitionSpec(**{"id": "comp1", "name": "comp1", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
+                              "benchmarks": [{"name": "mmlu", "min_score": 0.5, "settings_fingerprint": "0123456789abcdef"}],
                               "competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": 10 ** 6, **overrides})
 
 
@@ -129,6 +129,7 @@ class ScriptedCoordinator:
             run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": int(run_id[1:]) / 1000},
             repo="user/repo", revision="b" * 40, model_files=["m.gguf"], benchmarks=["mmlu"],
             measured_memory_bytes=900 * 1024,
+            settings_fingerprints={"mmlu": "0123456789abcdef"},
         )
 
 
@@ -315,15 +316,19 @@ async def test_leader_pays_live_kings_and_burns_the_rest(monkeypatch):
     crown_king(v, "closed", "hk2")
     sent = capture_weights(monkeypatch, v)
 
-    assert await v._compute_and_set_aggregate_weights(current_block=100)
+    await v._compute_and_set_aggregate_weights(current_block=100)
     assert sent == [{1: 0.5, 0: pytest.approx(0.5)}]
 
 
 @pytest.mark.asyncio
-async def test_no_live_competition_falls_back_to_copying_weights(monkeypatch):
-    v = make_validator(monkeypatch, metagraph=metagraph_of("owner"))
-    store.insert_competition(v._db, make_spec(start_block=1000))
-    assert not await v._compute_and_set_aggregate_weights(current_block=100)
+async def test_no_live_competition_burns_everything(monkeypatch):
+    v = make_validator(monkeypatch, metagraph=metagraph_of("owner", "hk1"))
+    store.insert_competition(v._db, make_spec(id="closed", end_block=50))
+    crown_king(v, "closed", "hk1")
+    store.insert_competition(v._db, make_spec(id="future", start_block=1000))
+    sent = capture_weights(monkeypatch, v)
+    await v._compute_and_set_aggregate_weights(current_block=100)
+    assert sent == [{0: pytest.approx(1.0)}]
 
 
 @pytest.mark.asyncio
@@ -334,7 +339,7 @@ async def test_follower_pays_the_kings_the_leader_reports(monkeypatch):
         {"competition_id": "a", "version": 2, "emission_weight": 0.6, "king_hotkey": "hk1"},
     ])
     sent = capture_weights(monkeypatch, v)
-    assert await v._compute_and_set_aggregate_weights(current_block=100)
+    await v._compute_and_set_aggregate_weights(current_block=100)
     assert sent == [{1: 0.6, 0: pytest.approx(0.4)}]
 
 

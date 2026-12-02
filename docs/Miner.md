@@ -100,21 +100,28 @@ benchmarks to finish.
 | `--only mmlu,gsm8k` | Run just these (`--only kl` runs the KL check alone) |
 | `--rerun` | Re-run benchmarks that already have a saved run id |
 | `--yes` | Skip the price confirmation prompt |
-| `--force-price` | Accept the current price without quoting first |
+| `--force-price` | Accept the current price without confirming the quote |
 
 If a quote fails with "…was not found on Hugging Face, or it is private", the
 token id is missing or the token cannot read the repo.
 
+Every benchmark runs with the competition's pinned Workbench preset version,
+and only runs whose settings fingerprint matches the competition's are
+accepted. `tpn benchmark` checks the quoted fingerprint before paying and stops
+if it differs, listing any preset setting your model cannot use.
+
 Re-running one benchmark is cheap: `tpn benchmark --only <name> --rerun`
 replaces just that run id and leaves the others alone. Runs of the same model
-from an earlier competition stay valid, so an unchanged model needs no
-re-benchmarking.
+from an earlier competition stay valid when that benchmark's fingerprint is the
+same.
 
 Every run must have **completed** before you submit: a run still in progress
 gets the submission rejected. Check progress in the benchmark service GUI.
 
 Driving the benchmark service directly is also fine: `tpn submit --runs`
-accepts run ids from any source.
+accepts run ids from any source, as long as each run used the competition's
+preset (`"preset": {"id": ..., "version": ...}` in the request) and nothing
+that changes its settings.
 
 #### The KL check
 

@@ -38,7 +38,7 @@ class FakeWallet:
 @pytest.fixture
 def leader(monkeypatch, tmp_path):
     """A leader at block 5 with one competition; records POSTs."""
-    state = {"spec": {"id": "comp-a", "name": "comp-a", "start_block": 0,
+    state = {"spec": {"id": "comp-a", "name": "comp-a", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
                       "benchmarks": [{"name": "mmlu", "min_score": 0.5}]},
              "reply": FakeResponse({"submission_id": 7, "submitted_block": 5}, 202), "posts": []}
 
@@ -117,7 +117,7 @@ def test_missing_upload_fields_exit_before_sending(leader):
 # ── Run resolution ───────────────────────────────────────────────────────────
 
 def kl_spec(**overrides) -> CompetitionSpec:
-    return CompetitionSpec(**{"id": "comp-a", "name": "comp-a", "start_block": 0,
+    return CompetitionSpec(**{"id": "comp-a", "name": "comp-a", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
                               "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
                               "kl_corpus_id": "corpus-000002", "model_repo": "a/b", **overrides})
 

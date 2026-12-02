@@ -30,6 +30,7 @@ def make_spec(comp_id="comp-a", **overrides):
         "id": comp_id,
         "name": "Test",
         "start_block": 0,
+        "preset": {"id": "comp", "version": 1},
         "benchmarks": [{"name": "mmlu", "min_score": 0.5}],
     }
     fields.update(overrides)

@@ -18,7 +18,7 @@ DECAY = 72 * 3600 // 12
 
 
 def make_spec(id="c", **overrides) -> CompetitionSpec:
-    return CompetitionSpec(**{"id": id, "name": id, "start_block": 0, "benchmarks": TASKS, **overrides})
+    return CompetitionSpec(**{"id": id, "name": id, "start_block": 0, "preset": {"id": "comp", "version": 1}, "benchmarks": TASKS, **overrides})
 
 
 def make_ceiling_spec(**overrides) -> CompetitionSpec:

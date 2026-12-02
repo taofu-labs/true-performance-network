@@ -102,9 +102,14 @@
 
   <section>
     <h2>5 · Benchmarks</h2>
+    <div class="grid">
+      <div><label for="preset_id">Workbench preset ID</label><input id="preset_id" placeholder="tpn-fluid-007"></div>
+      <div><label for="preset_version">Preset version</label><input id="preset_version" type="number" min="1" step="1"></div>
+    </div>
+    <div class="hint">Every run must use this preset version. For fluid_knowledge the preset must pin the epoch.</div>
     <div id="benchmarks"></div>
     <button id="add_benchmark">+ Benchmark</button>
-    <div class="hint">fluid_knowledge needs a pinned, not-yet-revealed epoch, e.g. epoch-000002-r1.</div>
+    <div class="hint">Leave a settings fingerprint blank to take it from the seed king's run for that benchmark.</div>
   </section>
 
   <section>
@@ -284,16 +289,16 @@ function setField(field, ms, fromBlock = false) {
 }
 
 // ── repeating rows ─────────────────────────────────────────────────
-function addBenchmark(name = "", min = "0", epoch = "") {
+function addBenchmark(name = "", min = "0", fingerprint = "") {
   const row = document.createElement("div");
   row.className = "row bench";
   row.innerHTML = `<div><label>Benchmark</label><input data-b="name"></div>
     <div><label>Min score (0–1)</label><input type="number" min="0" max="1" step="any" data-b="min"></div>
-    <div><label>Fluid epoch</label><input data-b="epoch" placeholder="only for fluid_knowledge"></div>
+    <div><label>Settings fingerprint</label><input data-b="fingerprint" placeholder="16 hex characters"></div>
     <button>Remove</button>`;
   row.querySelector('[data-b="name"]').value = name;
   row.querySelector('[data-b="min"]').value = min;
-  row.querySelector('[data-b="epoch"]').value = epoch;
+  row.querySelector('[data-b="fingerprint"]').value = fingerprint;
   row.querySelector("button").onclick = () => { row.remove(); update(); };
   $("benchmarks").append(row);
 }
@@ -319,18 +324,19 @@ function buildSpec() {
   const problems = [];
   const benchmarks = [...$("benchmarks").children].map(row => {
     const name = row.querySelector('[data-b="name"]').value.trim();
-    const epoch = row.querySelector('[data-b="epoch"]').value.trim();
-    return { name, min_score: Number(row.querySelector('[data-b="min"]').value || 0), ...(epoch ? { fluid_epoch_id: epoch } : {}) };
+    const fingerprint = row.querySelector('[data-b="fingerprint"]').value.trim().toLowerCase();
+    return { name, min_score: Number(row.querySelector('[data-b="min"]').value || 0), ...(fingerprint ? { settings_fingerprint: fingerprint } : {}) };
   });
   const type = $("competition_type").value;
   const spec = {
-    schema_version: 2,
+    schema_version: 3,
     id: $("id").value.trim(),
     name: $("name").value.trim(),
     description: $("description").value.trim() || null,
     model_repo: $("model_repo").value.trim() || null,
     start_block: num("start_block"),
     end_block: $("end_block").value.trim() === "" ? null : num("end_block"),
+    preset: { id: $("preset_id").value.trim(), version: num("preset_version") },
     benchmarks,
     emission_weight: num("emission_weight") / 100,
     competition_type: type,
@@ -357,7 +363,10 @@ function buildSpec() {
   if (head && spec.start_block <= head.block) problems.push("Go-live time must be in the future.");
   if (spec.end_block != null && !(spec.end_block > spec.start_block)) problems.push("It must close after it goes live.");
   if (!benchmarks.length) problems.push("Add at least one benchmark.");
-  if (benchmarks.some(b => b.name === "fluid_knowledge" && !b.fluid_epoch_id)) problems.push("fluid_knowledge needs a Fluid epoch.");
+  if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(spec.preset.id)) problems.push("Enter the Workbench preset ID.");
+  if (!(Number.isInteger(spec.preset.version) && spec.preset.version >= 1)) problems.push("Enter the preset version.");
+  if (benchmarks.some(b => b.settings_fingerprint && !/^[0-9a-f]{16}$/.test(b.settings_fingerprint))) problems.push("A settings fingerprint is 16 hex characters.");
+  if (!spec.seed_king && benchmarks.some(b => !b.settings_fingerprint)) problems.push("Every benchmark needs a settings fingerprint, or add a seed king to take them from.");
   if (benchmarks.some(b => b.name === "kl")) problems.push("\"kl\" is reserved for the KL check and cannot name a benchmark.");
   if (spec.kl_corpus_id && !spec.model_repo) problems.push("A KL check needs the base model HF repo — it is what miners are compared against.");
   if (spec.min_kl_score != null && !(spec.min_kl_score > 0 && spec.min_kl_score <= 1)) problems.push("Minimum KL score must be above 0 and at most 1.");

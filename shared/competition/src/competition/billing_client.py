@@ -16,8 +16,8 @@ directly, and they cannot buy credits. Top up through the web GUI first.
 import os
 import re
 import time
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 import requests
 from loguru import logger
@@ -51,6 +51,8 @@ class Quote:
     confirmation_token: Optional[str]
     estimated_runtime_seconds: Optional[float] = None
     reuse_eligible: bool = False
+    settings_fingerprints: Dict[str, str] = field(default_factory=dict)
+    skipped_settings: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -128,6 +130,7 @@ class BillingClient:
         data = self._call("POST", path, json=body)
         price = data.get("billing_price") or {}
         coordinator_quote = data.get("quote") or {}
+        settings = [entry for entry in data.get("benchmark_settings") or [] if entry.get("benchmark")]
         return Quote(
             charged_cents=int(price.get("charged_cents") or 0),
             payable_cents=int(price.get("payable_cents") or 0),
@@ -138,6 +141,16 @@ class BillingClient:
             confirmation_token=data.get("quote_confirmation_token"),
             estimated_runtime_seconds=coordinator_quote.get("estimated_runtime_seconds"),
             reuse_eligible=bool((data.get("reuse") or {}).get("eligible")),
+            settings_fingerprints={
+                e["benchmark"].split(":")[0]: e["settings_fingerprint"] for e in settings if e.get("settings_fingerprint")
+            },
+            skipped_settings={
+                e["benchmark"].split(":")[0]: [
+                    f"{skip.get('key')}: {skip.get('message') or skip.get('reason')}"
+                    for skip in (e.get("preset_fit") or {}).get("skipped") or []
+                ]
+                for e in settings
+            },
         )
 
     def submit(
@@ -220,32 +233,21 @@ class BillingClient:
             delay = min(delay * 2, poll_interval)
 
 
-def build_request(
-    repository: str,
-    revision: str,
-    file: str,
-    benchmark: str,
-    benchmark_engine: str = "lm_eval",
-    fluid_epoch_id: Optional[str] = None,
-) -> dict:
+def build_request(repository: str, revision: str, file: str, benchmark: str, preset: dict) -> dict:
     """
     Build a benchmark request pinned to exactly the artifact a miner submits.
 
     The leader verifies the run's repo, revision and file against the
-    submission, so all three must be the submitted ones — a run against `main`, or
-    against a different .gguf in the same repo, scores 0.0. Same for the Fluid
-    epoch a competition pins: the coordinator's `fluid_knowledge:<epoch_id>`
-    selector runs exactly that epoch instead of whatever is latest.
+    submission, and its settings fingerprint against the competition's. The
+    preset owns every setting, so the request names nothing else.
     """
-    if fluid_epoch_id:
-        benchmark = f"{benchmark}:{fluid_epoch_id}"
     return {
         "huggingface_repo": repository,
         "huggingface_revision": revision,
         "model_format": "gguf",
         "model_files": [file],
-        "benchmark_engine": benchmark_engine,
         "benchmark": benchmark,
+        "preset": {"id": preset["id"], "version": preset["version"]},
     }
 
 

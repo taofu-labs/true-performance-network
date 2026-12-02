@@ -9,7 +9,7 @@ from loguru import logger
 from common import settings as common_settings
 from common.chain import current_block as get_current_block, get_subtensor, get_wallet
 from competition import king_repo
-from competition.benchmark_client import model_card
+from competition.benchmark_client import king_card_overrides, king_description, model_card
 from competition.king_repo import KingRepoAccessError
 from validator.validator_health import HealthServerMixin
 from validator.api import LeaderApiMixin
@@ -172,14 +172,28 @@ class Validator(HealthServerMixin, LeaderApiMixin):
         # Count earlier copies, not hotkeys: a seed king may have a payout hotkey but is never copied.
         winner = 1 + sum(1 for k in store.kings_for_competition(self._db, spec.id, spec.version) if k["copy_repo"])
         dest = king_repo.dest_repo(validator_settings.HF_KING_ORG, spec.id, spec.version, winner)
-        card = model_card(spec.id, spec.version, submission.repository, submission.huggingface_revision,
-                          submission.file, ev.scores, ev.measured_memory_kb, row["hotkey"])
+        card = await asyncio.to_thread(self._king_card, spec, submission, ev, dest)
         await asyncio.to_thread(
             king_repo.copy_king, submission.repository, submission.file, submission.huggingface_revision,
             submission.file_sha256, store.get_hf_token(self._db, row["id"]), dest, card,
             validator_settings.HF_KING_TOKEN,
         )
         return dest
+
+    def _king_card(self, spec, submission, ev, dest) -> str:
+        kl = next((r for r in ev.runs if r.ok and r.kl_p99 is not None), None)
+        description = king_description(spec.id, spec.version, submission.repository, submission.huggingface_revision,
+                                       submission.file, ev.measured_memory_kb,
+                                       kl.kl_p99 if kl else None, kl.score if kl else None)
+        try:
+            return self._get_coordinator().model_card(
+                [r.run_id for r in ev.runs if r.ok],
+                king_card_overrides(dest, description, spec.model_repo),
+            )
+        except Exception as e:
+            logger.warning(f"{spec.id} v{spec.version}: coordinator model card for {dest} failed, "
+                           f"using the template — {e}")
+            return model_card(spec.id, spec.version, description, ev.scores)
 
     async def publish_due_kings(self, current_block: int) -> None:
         """Make king copies public once their private window ends, dethroned or not."""

@@ -247,6 +247,8 @@ def test_build_request_pins_the_artifact_and_sends_only_the_preset_for_settings(
         "huggingface_revision": "a" * 40,
         "model_format": "gguf",
         "model_files": ["model-Q4.gguf"],
+        "quantization": "Q4",
         "benchmark": "mmlu",
         "preset": {"id": "comp", "version": 3},
     }
+    assert "quantization" not in build_request("user/repo", "a" * 40, "model.gguf", "mmlu", PRESET)

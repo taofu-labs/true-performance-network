@@ -139,6 +139,11 @@ copies it, with a model card, into `HF_KING_ORG` as a private repo named
 competition's `king_private_blocks`. This needs disk for one model at a time and
 the bandwidth to move it twice.
 
+The model card comes from the coordinator's `POST /admin/model-cards`, built from the
+king's verified runs and published (its chart images become public on the
+benchmark service right away). If that call fails, the copy gets a plain card with
+the scores instead; the copy itself never fails over its card.
+
 Followers never call the coordinator or HuggingFace; they read the live kings
 from the leader's `GET /v1/follower/kings`. See `src/validator/README.md` for
 the API and primary-validator settings.

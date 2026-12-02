@@ -39,6 +39,7 @@ class RunVerification:
     # the KL run carries it (it loads the submitted model against the base);
     # 0 means the run reported none.
     measured_memory_kb: int = 0
+    kl_p99: Optional[float] = None
     # The coordinator could not be asked; retry later rather than reject.
     transient: bool = False
 
@@ -222,6 +223,7 @@ def verify_kl_run(
         run_id=run_id,
         ok=True,
         score=multiplier,
+        kl_p99=float(quantile),
         reason=(
             f"KL P{KL_QUANTILE}={quantile:.6g} nats on {KL_PAIRING} -> x{multiplier:.4f}"
             f", {measured_bytes // 1024:,} KB GPU"

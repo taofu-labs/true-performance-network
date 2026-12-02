@@ -360,6 +360,7 @@ def test_kl_run_verifies_and_returns_the_multiplier():
     result = verify_kl()
     assert result.ok and result.benchmark == "kl"
     assert result.score == pytest.approx(0.8646, abs=1e-4)
+    assert result.kl_p99 == 0.1455
 
 
 def test_kl_rejects_a_verifier_protocol_run():

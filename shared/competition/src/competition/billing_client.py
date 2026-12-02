@@ -246,6 +246,7 @@ def build_request(repository: str, revision: str, file: str, benchmark: str, pre
         "huggingface_revision": revision,
         "model_format": "gguf",
         "model_files": [file],
+        **({"quantization": quantization} if (quantization := gguf_quantization(file)) else {}),
         "benchmark": benchmark,
         "preset": {"id": preset["id"], "version": preset["version"]},
     }

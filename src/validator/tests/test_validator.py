@@ -242,14 +242,16 @@ def hf(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_new_king_is_copied_private_then_published_after_its_window(leader, hf):
+async def test_a_new_king_is_copied_private_then_published_after_its_window(leader, hf, monkeypatch):
     queue(leader, 0.6, block=10, hf_token="hf_read")
+    monkeypatch.setattr("validator.validator.get_current_block", lambda _: 150)  # the copy took 50 blocks
     await leader.evaluate_pending(make_spec(), current_block=100)
     assert hf["copies"] == [("tpn/tpn-comp1-v1-w1", "hf_read")]
     [king] = store.kings_for_competition(leader._db, "comp1", 1)
-    assert king["publish_at_block"] == 100 + make_spec().king_private_blocks
+    assert (king["crowned_block"], king["publish_at_block"]) == (150, 150 + make_spec().king_private_blocks)
 
     second = queue(leader, 0.9, block=200, hotkey="hk2")  # dethroned before its window ends: still published
+    monkeypatch.setattr("validator.validator.get_current_block", lambda _: 200)
     await leader.evaluate_pending(make_spec(), current_block=200)
     assert hf["copies"][-1][0] == "tpn/tpn-comp1-v1-w2"
     await leader.publish_due_kings(king["publish_at_block"] - 1)
@@ -321,8 +323,7 @@ def crown_king(v, competition_id, hotkey):
         file="m.gguf", file_sha256="a" * 64, huggingface_revision="b" * 40,
     )
     sid = store.insert_submission(v._db, submission, hotkey, submitted_block=1)
-    store.set_submission_result(v._db, sid, "evaluated", final_score=0.6, measured_memory_kb=900)
-    store.crown(v._db, sid, crowned_block=1)
+    store.crown(v._db, sid, 1, 0.6, 900)
 
 
 def capture_weights(monkeypatch, v):

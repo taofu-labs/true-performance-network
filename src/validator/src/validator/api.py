@@ -338,6 +338,8 @@ class LeaderApiMixin:
         duplicate = self._duplicate_error(spec, hotkey, submission.file_sha256)
         if duplicate:
             return duplicate
+        # And re-read the spec: an admin may have closed it during the HF check.
+        spec = CompetitionSpec.model_validate(store.get_competition(self._db, spec.id, spec.version))
         if not spec.is_live(block):
             return web.json_response({"error": f"{spec.id} v{spec.version} closed at block {spec.end_block}"}, status=409)
         submission_id = store.insert_submission(self._db, submission, hotkey, block)

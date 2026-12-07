@@ -158,10 +158,11 @@ class Validator(HealthServerMixin, LeaderApiMixin):
                                             ev.final_score, ev.measured_memory_kb, ev.scores)
                 failures.pop(row["id"])
                 continue
-            store.set_submission_result(self._db, row["id"], "evaluated", None, ev.final_score,
-                                        ev.measured_memory_kb, ev.scores)
-            store.crown(self._db, row["id"], crowned_block=current_block, copy_repo=copy_repo,
-                        publish_at_block=current_block + spec.king_private_blocks if copy_repo else None)
+            # Re-read: the copy can take many blocks, and the private window starts once it's done.
+            crowned_block = await asyncio.to_thread(get_current_block, self.subtensor)
+            store.crown(self._db, row["id"], crowned_block, ev.final_score, ev.measured_memory_kb, ev.scores,
+                        copy_repo=copy_repo,
+                        publish_at_block=crowned_block + spec.king_private_blocks if copy_repo else None)
             logger.info(f"👑 {spec.id} v{spec.version}: submission {row['id']} from {row['hotkey'][:8]} "
                         f"is king (score={ev.final_score:.6f}, memory={ev.measured_memory_kb:,}KB)")
 
@@ -182,8 +183,7 @@ class Validator(HealthServerMixin, LeaderApiMixin):
 
     def _king_card(self, spec, submission, ev, dest) -> str:
         kl = next((r for r in ev.runs if r.ok and r.kl_p99 is not None), None)
-        description = king_description(spec.id, spec.version, submission.repository, submission.huggingface_revision,
-                                       submission.file, ev.measured_memory_kb,
+        description = king_description(spec.id, spec.version, submission.file, ev.measured_memory_kb,
                                        kl.kl_p99 if kl else None, kl.score if kl else None)
         try:
             return self._get_coordinator().model_card(

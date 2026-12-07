@@ -98,12 +98,10 @@ def test_queue_order_pending_and_sha_dedup(tmp_path):
 def test_crown_builds_king_history_and_drops_the_token(tmp_path):
     conn = make_conn(tmp_path)
     first = store.insert_submission(conn, make_submission("a"), None, submitted_block=0, is_seed=True)
-    store.set_submission_result(conn, first, "evaluated", final_score=0.5, measured_memory_kb=900, verified_scores={"mmlu": 0.5})
-    store.crown(conn, first, crowned_block=100)
+    store.crown(conn, first, 100, 0.5, 900, {"mmlu": 0.5})
 
     second = store.insert_submission(conn, make_submission("b", hf_token="t"), "hk1", submitted_block=150)
-    store.set_submission_result(conn, second, "evaluated", final_score=0.6, measured_memory_kb=800)
-    store.crown(conn, second, crowned_block=160, copy_repo="org/tpn-comp1-v1-w1", publish_at_block=7360)
+    store.crown(conn, second, 160, 0.6, 800, copy_repo="org/tpn-comp1-v1-w1", publish_at_block=7360)
 
     kings = store.kings_for_competition(conn, "comp1", 1)
     assert [(k["hotkey"], k["final_score"], k["measured_memory_kb"], k["submitted_block"]) for k in kings] == [

@@ -449,10 +449,14 @@ def crown(
     conn: sqlite3.Connection,
     submission_id: int,
     crowned_block: int,
+    final_score: float,
+    measured_memory_kb: int,
+    verified_scores: Optional[Dict[str, float]] = None,
     copy_repo: Optional[str] = None,
     publish_at_block: Optional[int] = None,
 ) -> None:
-    """Make an evaluated submission the king of its competition version."""
+    """Record a submission's result and make it king in one transaction, so a crash
+    can't leave a winner marked evaluated but never crowned."""
     sub = conn.execute(
         "SELECT * FROM submissions WHERE id = ?", (submission_id,)
     ).fetchone()
@@ -461,12 +465,15 @@ def crown(
             """INSERT INTO kings (competition_id, version, submission_id, hotkey, final_score,
                  measured_memory_kb, submitted_block, crowned_block, copy_repo, publish_at_block)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (sub["competition_id"], sub["version"], submission_id, sub["hotkey"], sub["final_score"],
-             sub["measured_memory_kb"], sub["submitted_block"], crowned_block, copy_repo, publish_at_block),
+            (sub["competition_id"], sub["version"], submission_id, sub["hotkey"], final_score,
+             measured_memory_kb, sub["submitted_block"], crowned_block, copy_repo, publish_at_block),
         )
         conn.execute(
-            "UPDATE submissions SET status = 'king', hf_token = NULL, updated_at = ? WHERE id = ?",
-            (time.time(), submission_id),
+            """UPDATE submissions SET status = 'king', failure_reason = NULL, final_score = ?,
+                 measured_memory_kb = ?, verified_scores_json = ?, hf_token = NULL, updated_at = ?
+               WHERE id = ?""",
+            (final_score, measured_memory_kb,
+             json.dumps(verified_scores) if verified_scores is not None else None, time.time(), submission_id),
         )
 
 
@@ -494,9 +501,7 @@ def insert_seed_king(
     from start_block, so the decay starts at go-live. Never copied: no copy_repo.
     `hotkey` is who its share is paid to; None burns it."""
     submission_id = insert_submission(conn, submission, hotkey, start_block, is_seed=True)
-    set_submission_result(conn, submission_id, "evaluated", final_score=final_score,
-                          measured_memory_kb=measured_memory_kb, verified_scores=verified_scores)
-    crown(conn, submission_id, crowned_block=start_block)
+    crown(conn, submission_id, start_block, final_score, measured_memory_kb, verified_scores)
     return submission_id
 
 

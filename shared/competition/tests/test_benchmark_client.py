@@ -313,7 +313,7 @@ def test_extract_model_identity_reads_settings_fingerprints_and_practice():
 
 def test_king_description_states_the_scored_kl_only_when_there_is_one():
     from competition.benchmark_client import king_description
-    args = ("c1", 1, "miner/model", "b" * 40, "m.gguf", 900)
+    args = ("c1", 1, "m.gguf", 900)
     assert "Scored KL" not in king_description(*args)
     assert "- Scored KL: 0.1455 nats at P99" in king_description(*args, 0.1455, 0.8646)
     assert "(KL score 0.8646)" in king_description(*args, 0.1455, 0.8646)

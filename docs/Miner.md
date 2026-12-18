@@ -106,14 +106,13 @@ If a quote fails with "…was not found on Hugging Face, or it is private", the
 token id is missing or the token cannot read the repo.
 
 Every benchmark runs with the competition's pinned Workbench preset version,
-and only runs whose settings fingerprint matches the competition's are
-accepted. `tpn benchmark` checks the quoted fingerprint before paying and stops
-if it differs, listing any preset setting your model cannot use.
+and only runs ordered with that preset id and version are accepted.
+`tpn benchmark` always orders with it.
 
 Re-running one benchmark is cheap: `tpn benchmark --only <name> --rerun`
 replaces just that run id and leaves the others alone. Runs of the same model
-from an earlier competition stay valid when that benchmark's fingerprint is the
-same.
+from an earlier competition stay valid when it pins the same preset id and
+version.
 
 Every run must have **completed** before you submit: a run still in progress
 gets the submission rejected. Check progress in the benchmark service GUI.
@@ -147,10 +146,15 @@ includes the KL run by default and `tpn submit` asks for it if it is missing.
 
 #### Memory
 
-You do not report your model's memory usage. The benchmark service measures the
-GPU memory your model takes to load during its runs, and the validator reads
-that figure from the run. A competition with a memory cap enforces it against
-that measurement.
+You do not report your model's memory usage. The benchmark service loads your
+model in the KL run and reads llama.cpp's buffer sizes, and the validator scores
+**weights + KV cache** on the GPU from that run. A competition with a memory cap
+enforces it against that figure.
+
+The runner's compute buffer is left out: it is sized by the runner (batch ×
+vocabulary logits), not by your quantization. Tensors llama.cpp keeps in host
+RAM (such as Gemma's per-layer token embeddings) are not GPU weights and do not
+count. A KL run without the weights/KV breakdown cannot be scored.
 
 This is **GPU memory at full offload**, which is not the same quantity as a
 host-RAM figure measured on CPU — don't carry a threshold over from one to the

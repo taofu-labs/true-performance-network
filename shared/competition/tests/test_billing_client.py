@@ -77,8 +77,6 @@ def test_quote_extracts_price_and_confirmation_token(monkeypatch):
         },
         "reuse": {"eligible": False},
         "quote_confirmation_token": "signed-token",
-        "benchmark_settings": [{"benchmark": "mmlu", "settings_fingerprint": "a" * 16, "preset_fit": {
-            "applied": [], "skipped": [{"key": "context_length", "reason": "model_limit", "message": "too long"}]}}],
     }), monkeypatch)
 
     quote = client.quote(build_request("user/repo", "a" * 40, "m.gguf", "mmlu", PRESET))
@@ -86,8 +84,6 @@ def test_quote_extracts_price_and_confirmation_token(monkeypatch):
     assert quote.available_credit_cents == 5000
     assert quote.confirmation_token == "signed-token"
     assert quote.estimated_runtime_seconds == 600
-    assert quote.settings_fingerprints == {"mmlu": "a" * 16}
-    assert quote.skipped_settings == {"mmlu": ["context_length: too long"]}
 
 
 def test_quote_reports_missing_credit(monkeypatch):

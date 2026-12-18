@@ -13,7 +13,7 @@ Each competition defines a base model (`model_repo`), a set of benchmarks with m
 
 In `gpu_memory_ceiling`, a model is only as good as its weakest benchmark: a strong result on one cannot make up for a weak result on another.
 
-**Memory is measured by the benchmark service**, not by you and not by the validator: it is the GPU memory your model took to load during its runs.
+**Memory is measured by the benchmark service**, not by you and not by the validator: it is your model's GPU weights + KV cache as llama.cpp reports them in the KL run. The runner's compute buffer does not count.
 
 Competitions are served by the leader validator (`GET /v1/competitions`); `tpn competitions` lists them.
 
@@ -63,7 +63,7 @@ The leader evaluates pending submissions **one at a time, in submission order**,
    - your **file** is among the run's loaded model files
    - where HF exposes an LFS sha256, it matches your `file_sha256`
    - the run covers that benchmark, the benchmark completed, and it has a score
-   - a benchmark run's **settings fingerprint** is the competition's for that benchmark, and it is not a Fluid practice run
+   - a benchmark run was ordered with the competition's **preset id and version**, and it is not a Fluid practice run
 
    Any unverified run → **rejected**, with the reason.
 2. **Gates**: benchmark floors, a measured memory figure exists, the memory cap (`gpu_memory_ceiling`), the KL gate (`memory_gated` with `min_kl_score`), and a score above 0.

@@ -45,7 +45,6 @@ class BenchmarkPreset(BaseModel):
 class BenchmarkTask(BaseModel):
     name: str
     min_score: float
-    settings_fingerprint: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{16}$")
 
 
 # Version 1 was commit/reveal; such a row must fail to load, not run with its

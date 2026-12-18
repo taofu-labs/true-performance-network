@@ -14,7 +14,7 @@ Select backend via env:
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Protocol, runtime_checkable
+from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 import requests
 import tenacity
@@ -116,7 +116,10 @@ class RunStatus:
     # run can be `partially_completed` with some children failed.
     benchmarks: List[str] = field(default_factory=list)
     item_status: Dict[str, str] = field(default_factory=dict)
-    settings_fingerprints: Dict[str, str] = field(default_factory=dict)
+    # The named preset the run was ordered with, as (id, version), from the
+    # coordinator's top-level `benchmark_preset`. None for a custom run, and for
+    # comparison runs, which are never ordered from a preset.
+    benchmark_preset: Optional[Tuple[str, Optional[int]]] = None
     fluid_practice: bool = False
 
     # Comparison (KL) runs only; None for benchmark runs.
@@ -126,10 +129,10 @@ class RunStatus:
     # the DTO's `models` block, which carries runtime descriptors and no repo id.
     base_repo: Optional[str] = None
 
-    # GPU bytes the run's model took to load, from the coordinator's
-    # `vram.measured`. This replaces the validator's own RAM measurement, so it
-    # is the figure a competition's memory cap is enforced against. None when no
-    # runtime reported a usable block.
+    # GPU bytes of the KL run's candidate weights + KV cache, from the
+    # coordinator's `comparison.models.candidate.vram.measured`. The figure a
+    # competition's memory cap is enforced against. None on benchmark runs, and
+    # when the candidate reported no weights/KV breakdown.
     measured_memory_bytes: Optional[int] = None
 
     # Repo visibility as the coordinator saw it. A winning model has to be
@@ -313,7 +316,6 @@ def _extract_model_identity(data: dict) -> dict:
 
     benchmarks = data.get("benchmarks") or ([data["benchmark"]] if data.get("benchmark") else [])
     quote = data.get("quote") or {}
-    fingerprints = quote.get("settings_fingerprints") or {}
 
     return dict(
         repo=model.get("repo"),
@@ -323,7 +325,7 @@ def _extract_model_identity(data: dict) -> dict:
         file_hashes=file_hashes,
         benchmarks=list(benchmarks),
         item_status=item_status,
-        settings_fingerprints={name.split(":")[0]: value for name, value in fingerprints.items()},
+        benchmark_preset=_benchmark_preset(data),
         fluid_practice=(quote.get("fluid_epoch") or {}).get("ranking_eligible") is False,
         comparison=data.get("comparison"),
         dataset=model_source.get("dataset"),
@@ -334,25 +336,42 @@ def _extract_model_identity(data: dict) -> dict:
     )
 
 
+def _benchmark_preset(data: dict) -> Optional[Tuple[str, Optional[int]]]:
+    """
+    The run's preset as (id, version), from the coordinator's top-level
+    `benchmark_preset` ({id, version, name} or null). The name is a label that
+    can change between versions, so it is not kept.
+    """
+    stamp = data.get("benchmark_preset")
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("id"), str):
+        return None
+    version = stamp.get("version")
+    return stamp["id"], version if isinstance(version, int) and not isinstance(version, bool) else None
+
+
 def _measured_memory_bytes(data: dict) -> Optional[int]:
     """
-    GPU bytes the run's model took to load, from the coordinator's `vram.measured`.
+    GPU bytes the KL run's candidate holds for the model itself: weights + KV
+    cache, from the coordinator's `comparison.models.candidate.vram.measured`
+    (`weights_bytes` + `kv_cache_bytes`, read off llama.cpp's buffer log).
 
-    A comparison reports one block per role, and the candidate is the side the
-    submission names; a benchmark reports one suite-level block, because a
-    single model load serves every child benchmark. `estimated` is theory from
-    the quote and is deliberately ignored — only a real measurement may decide a
-    memory cap.
+    The compute buffer in `total_bytes` is left out on purpose: it is set by the
+    runner (ubatch x vocab logits, ~2.4 GB on a 262k vocab), not by the
+    quantization, so it would only shift every candidate's figure by the same
+    runner-dependent amount. A measurement without the breakdown (the older
+    `torch_mem_get_info_delta` method) has no weights figure and is unscoreable.
+
+    Only the candidate's block counts: the base's is another model, and the
+    run-level `result`/`result_summary` blocks are not tied to a role, so no
+    fallback. Benchmark runs are ignored on purpose, since each loads at its own
+    context and the cap must be checked against one. `estimated` is theory from
+    the quote — only a real measurement may decide a memory cap.
     """
     candidate = ((data.get("comparison") or {}).get("models") or {}).get("candidate") or {}
-    for block in (
-        candidate.get("vram"),
-        (data.get("result_summary") or {}).get("vram"),
-        (data.get("result") or {}).get("vram"),
-    ):
-        total = ((block or {}).get("measured") or {}).get("total_bytes")
-        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
-            return total
+    measured = (candidate.get("vram") or {}).get("measured") or {}
+    weights, kv = measured.get("weights_bytes"), measured.get("kv_cache_bytes")
+    if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (weights, kv)):
+        return weights + kv
     return None
 
 

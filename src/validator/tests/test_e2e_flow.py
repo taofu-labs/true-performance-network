@@ -12,6 +12,7 @@ from bittensor import http_auth, sp_core
 from common import settings as common_settings
 from common.models.competition import CompetitionSpec
 from competition.benchmark_client import RunStatus, RunStatusCode
+from kl_run import KL_RUN, KL_RUN_ID, KL_SPEC, kl_status
 from validator import api as api_module
 from validator import settings as validator_settings
 from validator import store
@@ -39,11 +40,12 @@ class Coordinator:
     """Run "r<score*1000>" scores that."""
 
     def poll(self, run_id):
+        if run_id == KL_RUN_ID:
+            return kl_status("miner/model", ["m.gguf"])
         return RunStatus(
             run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": int(run_id[1:]) / 1000},
             repo="miner/model", revision="b" * 40, model_files=["m.gguf"], benchmarks=["mmlu"],
-            measured_memory_bytes=900 * 1024,
-            settings_fingerprints={"mmlu": "0123456789abcdef"},
+            benchmark_preset=("comp", 1),
         )
 
 
@@ -69,12 +71,12 @@ def leader(monkeypatch):
 
 def spec(**overrides):
     return {"id": "comp1", "name": "c", "start_block": 600,
-            "competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": 10 ** 6,
-            "preset": {"id": "comp", "version": 1}, "benchmarks": [{"name": "mmlu", "min_score": 0.5, "settings_fingerprint": "0123456789abcdef"}], **overrides}
+            "competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": 10 ** 6, **KL_SPEC,
+            "preset": {"id": "comp", "version": 1}, "benchmarks": [{"name": "mmlu", "min_score": 0.5}], **overrides}
 
 
 def payload(run_id, version=1):
-    return {"competition_id": "comp1", "version": version, "runs": [{"b": "mmlu", "r": run_id}],
+    return {"competition_id": "comp1", "version": version, "runs": [{"b": "mmlu", "r": run_id}, KL_RUN],
             "repository": "miner/model", "file": "m.gguf", "file_sha256": f"{run_id[1:]:0>64}",
             "huggingface_revision": "b" * 40}
 

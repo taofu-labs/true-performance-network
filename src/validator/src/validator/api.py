@@ -152,23 +152,9 @@ def creation_errors(spec: CompetitionSpec, current_block: int) -> list[str]:
     for b in spec.benchmarks:
         if not 0 <= b.min_score <= 1:
             errors.append(f"{b.name}: min_score must be between 0 and 1")
-        if not b.settings_fingerprint:
-            errors.append(f"{b.name}: settings_fingerprint is required (or a seed_king run to take it from)")
-    if (spec.kl_corpus_id and spec.competition_type == CompetitionType.MEMORY_GATED
-            and spec.min_kl_score is None):
-        errors.append("kl_corpus_id on memory_gated does nothing without min_kl_score")
+    if not spec.kl_corpus_id:
+        errors.append("kl_corpus_id is required: the KL run is the only source of the measured GPU memory")
     return errors
-
-
-def seed_fingerprints(spec: CompetitionSpec, coordinator) -> CompetitionSpec:
-    runs = spec.seed_king.run_ids
-    tasks = []
-    for task in spec.benchmarks:
-        if not task.settings_fingerprint and task.name in runs:
-            found = coordinator.poll(runs[task.name]).settings_fingerprints.get(task.name)
-            task = task.model_copy(update={"settings_fingerprint": found})
-        tasks.append(task)
-    return spec.model_copy(update={"benchmarks": tasks})
 
 
 def _public_submission(row: dict, benchmarks: list[dict] | None = None) -> dict:
@@ -449,11 +435,6 @@ class LeaderApiMixin:
             spec = CompetitionSpec.model_validate({**data, "version": store.max_version(self._db, competition_id) + 1})
         except ValueError as e:
             return web.json_response({"error": f"invalid competition spec: {e}"}, status=422)
-        if spec.seed_king and any(not t.settings_fingerprint for t in spec.benchmarks):
-            try:
-                spec = await asyncio.to_thread(seed_fingerprints, spec, self._get_coordinator())
-            except Exception as e:
-                return web.json_response({"error": f"seed_king: coordinator unreachable: {e}"}, status=503)
         errors = creation_errors(spec, current_block)
         if errors:
             return web.json_response({"error": "; ".join(errors)}, status=422)

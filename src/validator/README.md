@@ -109,11 +109,10 @@ be in the future; the id is up to 64 letters, digits, `.`, `_` or single `-` (it
 names the king copies' HF repos). 409 if the id exists. Version numbers are never
 reused, even after a forced delete.
 
-Every spec pins a Workbench `preset` (`{"id", "version"}`) and gives each benchmark the
-`settings_fingerprint` its runs must carry (`quote.settings_fingerprints` in the
-coordinator's `/status`). A blank fingerprint is taken from the seed king's run for that
-benchmark; without a seed king it is required. A coordinator deploy that changes a
-default setting changes fingerprints: add a new version with the new ones.
+Every spec pins a Workbench `preset` (`{"id", "version"}`). A benchmark run is accepted
+only if it was ordered with that preset id and version (`benchmark_preset` in the
+coordinator's `/status`). The preset owns every score-affecting setting, so a coordinator
+deploy that changes a default does not invalidate runs; a new preset version does.
 
 A spec may carry a `seed_king`: the team's model to beat, in the same shape as a
 submission (`repository`, `file`, `file_sha256`, `huggingface_revision`, `runs`),

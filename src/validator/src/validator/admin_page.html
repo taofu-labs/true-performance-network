@@ -21,7 +21,7 @@
   button:disabled { opacity:.5; cursor:default; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px; }
   .row { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end; margin-bottom:8px; }
-  .bench { grid-template-columns:2fr 1fr 2fr auto; }
+  .bench { grid-template-columns:2fr 1fr auto; }
   .sched { grid-template-columns:2fr 1fr; }
   .hint { font-size:12px; color:var(--muted); margin-top:4px; }
   .muted { color:var(--muted); }
@@ -95,7 +95,7 @@
           <option value="gpu_memory_ceiling">GPU memory ceiling: under memory cap, best score wins</option>
           <option value="memory_gated">Memory gated: pass the score and KL gates, lowest memory wins</option>
         </select></div>
-      <div id="memory_box"><label for="max_memory_gib">GPU memory cap (GiB)</label><input id="max_memory_gib" type="number" min="0" step="any"><div class="hint">GPU memory the coordinator measures loading the candidate. Not host RAM — a cap from before 4.59.0 does not transfer.</div></div>
+      <div id="memory_box"><label for="max_memory_gib">GPU memory cap (GiB)</label><input id="max_memory_gib" type="number" min="0" step="any"><div class="hint">GPU weights + KV cache of the candidate in the KL run, as llama.cpp reports them; the runner's compute buffer is not counted. Not host RAM.</div></div>
       <div><label for="emission_weight">Share of subnet emission (%)</label><input id="emission_weight" type="number" min="0" max="100" step="any"></div>
     </div>
   </section>
@@ -109,7 +109,6 @@
     <div class="hint">Every run must use this preset version. For fluid_knowledge the preset must pin the epoch.</div>
     <div id="benchmarks"></div>
     <button id="add_benchmark">+ Benchmark</button>
-    <div class="hint">Leave a settings fingerprint blank to take it from the seed king's run for that benchmark.</div>
   </section>
 
   <section>
@@ -289,16 +288,14 @@ function setField(field, ms, fromBlock = false) {
 }
 
 // ── repeating rows ─────────────────────────────────────────────────
-function addBenchmark(name = "", min = "0", fingerprint = "") {
+function addBenchmark(name = "", min = "0") {
   const row = document.createElement("div");
   row.className = "row bench";
   row.innerHTML = `<div><label>Benchmark</label><input data-b="name"></div>
     <div><label>Min score (0–1)</label><input type="number" min="0" max="1" step="any" data-b="min"></div>
-    <div><label>Settings fingerprint</label><input data-b="fingerprint" placeholder="16 hex characters"></div>
     <button>Remove</button>`;
   row.querySelector('[data-b="name"]').value = name;
   row.querySelector('[data-b="min"]').value = min;
-  row.querySelector('[data-b="fingerprint"]').value = fingerprint;
   row.querySelector("button").onclick = () => { row.remove(); update(); };
   $("benchmarks").append(row);
 }
@@ -324,8 +321,7 @@ function buildSpec() {
   const problems = [];
   const benchmarks = [...$("benchmarks").children].map(row => {
     const name = row.querySelector('[data-b="name"]').value.trim();
-    const fingerprint = row.querySelector('[data-b="fingerprint"]').value.trim().toLowerCase();
-    return { name, min_score: Number(row.querySelector('[data-b="min"]').value || 0), ...(fingerprint ? { settings_fingerprint: fingerprint } : {}) };
+    return { name, min_score: Number(row.querySelector('[data-b="min"]').value || 0) };
   });
   const type = $("competition_type").value;
   const spec = {
@@ -365,8 +361,6 @@ function buildSpec() {
   if (!benchmarks.length) problems.push("Add at least one benchmark.");
   if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(spec.preset.id)) problems.push("Enter the Workbench preset ID.");
   if (!(Number.isInteger(spec.preset.version) && spec.preset.version >= 1)) problems.push("Enter the preset version.");
-  if (benchmarks.some(b => b.settings_fingerprint && !/^[0-9a-f]{16}$/.test(b.settings_fingerprint))) problems.push("A settings fingerprint is 16 hex characters.");
-  if (!spec.seed_king && benchmarks.some(b => !b.settings_fingerprint)) problems.push("Every benchmark needs a settings fingerprint, or add a seed king to take them from.");
   if (benchmarks.some(b => b.name === "kl")) problems.push("\"kl\" is reserved for the KL check and cannot name a benchmark.");
   if (spec.kl_corpus_id && !spec.model_repo) problems.push("A KL check needs the base model HF repo — it is what miners are compared against.");
   if (spec.min_kl_score != null && !(spec.min_kl_score > 0 && spec.min_kl_score <= 1)) problems.push("Minimum KL score must be above 0 and at most 1.");

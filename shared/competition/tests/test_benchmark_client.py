@@ -299,17 +299,26 @@ def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     assert status.item_status == {"mmlu": "completed", "gsm8k": "failed"}
 
 
-def test_extract_model_identity_reads_settings_fingerprints_and_practice():
+def test_extract_model_identity_reads_fluid_practice():
     from competition.benchmark_client import _extract_model_identity
     data = {"benchmark": "fluid_knowledge", "quote": {
-        "settings_fingerprints": {"fluid_knowledge:epoch-000001-r7": "a" * 16},
         "fluid_epoch": {"epoch_id": "epoch-000001-r7", "ranking_eligible": False},
     }}
-    identity = _extract_model_identity(data)
-    assert identity["settings_fingerprints"] == {"fluid_knowledge": "a" * 16}
-    assert identity["fluid_practice"] is True
+    assert _extract_model_identity(data)["fluid_practice"] is True
     plain = _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})
-    assert plain["settings_fingerprints"] == {} and plain["fluid_practice"] is False
+    assert plain["fluid_practice"] is False
+
+@pytest.mark.parametrize("stamp, expected", [
+    ({"id": "tpn-comp", "version": 1, "name": "TPN competition"}, ("tpn-comp", 1)),
+    ({"id": "tpn-comp", "version": None, "name": None}, ("tpn-comp", None)),
+    (None, None),
+    ("tpn-comp", None),
+])
+def test_extract_model_identity_reads_the_runs_benchmark_preset(stamp, expected):
+    from competition.benchmark_client import _extract_model_identity
+    identity = _extract_model_identity({"benchmark": "mmlu", "benchmark_preset": stamp})
+    assert identity["benchmark_preset"] == expected
+
 
 def test_king_description_states_the_scored_kl_only_when_there_is_one():
     from competition.benchmark_client import king_description

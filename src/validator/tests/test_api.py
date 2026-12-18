@@ -9,6 +9,7 @@ from bittensor import http_auth, sp_core
 from common.models.competition import CompetitionSpec
 from common.models.submission import MinerSubmission
 from competition.benchmark_client import RunStatus, RunStatusCode
+from kl_run import KL_RUN, KL_RUN_ID, KL_SPEC, kl_status
 from validator import api as api_module
 from validator import settings as validator_settings
 from validator import store
@@ -51,11 +52,12 @@ class SeedCoordinator:
     """Run "r<score*1000>" scores that; the team's runs bind to team/seed."""
 
     def poll(self, run_id):
+        if run_id == KL_RUN_ID:
+            return kl_status("team/seed", ["m.gguf"])
         return RunStatus(
             run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": int(run_id[1:]) / 1000},
             repo="team/seed", revision="b" * 40, model_files=["m.gguf"], benchmarks=["mmlu"],
-            measured_memory_bytes=900 * 1024,
-            settings_fingerprints={"mmlu": "0123456789abcdef"},
+            benchmark_preset=("comp", 1),
         )
 
 
@@ -67,7 +69,7 @@ def make_app(conn):
 
 def make_spec_json(comp_id="comp1", **overrides):
     return {"id": comp_id, "name": "Test", "start_block": 0, "preset": {"id": "comp", "version": 1}, 
-            "benchmarks": [{"name": "mmlu", "min_score": 0.5, "settings_fingerprint": "0123456789abcdef"}], **overrides}
+            "benchmarks": [{"name": "mmlu", "min_score": 0.5}], **KL_SPEC, **overrides}
 
 
 @pytest.fixture
@@ -197,7 +199,7 @@ async def test_pause_and_resume_one_version(conn, admin_key):
 # ── Submissions (miner-signed) ───────────────────────────────────────────────
 
 def submission_json(sha="a", **overrides):
-    return {"competition_id": "comp1", "version": 1, "runs": [{"b": "mmlu", "r": "r1"}],
+    return {"competition_id": "comp1", "version": 1, "runs": [{"b": "mmlu", "r": "r1"}, KL_RUN],
             "repository": "user/repo", "file": "m.gguf", "file_sha256": sha * 64,
             "huggingface_revision": "b" * 40, **overrides}
 
@@ -246,7 +248,7 @@ async def test_submission_is_queued_at_the_current_block_and_hides_the_token(con
 async def test_a_rejected_submission_shows_hotkey_and_repo_but_not_its_runs(conn, readable):
     store.insert_competition(conn, CompetitionSpec(**make_spec_json()))
     async with TestClient(TestServer(make_app(conn))) as client:
-        sid = (await (await submit(client, runs=[{"b": "mmlu", "r": "r777"}])).json())["submission_id"]
+        sid = (await (await submit(client, runs=[{"b": "mmlu", "r": "r777"}, KL_RUN])).json())["submission_id"]
         store.record_benchmark_verification(conn, sid, "mmlu", "r777", "user/repo", "b" * 40, "failed", 0.0, "r777 bad")
         store.set_submission_result(conn, sid, "rejected", "mmlu: run r777 failed")
         row = await (await client.get(f"/v1/submissions/{sid}")).json()
@@ -275,7 +277,7 @@ async def test_signer_under_another_prefix_is_stored_as_its_metagraph_address(co
     ({}, {"version": 2}, 404),                                     # no such version
     ({"start_block": 600}, {}, 409),                               # not live yet
     ({"end_block": 400}, {}, 409),                                 # closed
-    ({"kl_corpus_id": "c1", "model_repo": "a/b"}, {}, 422),        # KL run missing
+    ({}, {"runs": [{"b": "mmlu", "r": "r1"}]}, 422),               # KL run missing
     ({}, {"hf_token": "bad-token"}, 422),                          # repo not readable
     ({}, {"file_sha256": "x"}, 422),                               # malformed payload
 ])
@@ -359,7 +361,7 @@ async def test_a_hotkey_is_rate_limited_and_old_signatures_are_refused(conn, rea
 
 def seeded_spec(score=0.6, repository="team/seed", **overrides):
     seed = {"repository": repository, "file": "m.gguf", "file_sha256": f"{int(score * 1000):064x}",
-            "huggingface_revision": "b" * 40, "runs": [{"b": "mmlu", "r": f"r{int(score * 1000)}"}]}
+            "huggingface_revision": "b" * 40, "runs": [{"b": "mmlu", "r": f"r{int(score * 1000)}"}, KL_RUN]}
     return make_spec_json(start_block=600, seed_king=seed, **overrides)
 
 
@@ -377,14 +379,6 @@ async def test_seed_king_is_verified_at_creation_and_crowned_without_a_copy(conn
     [king] = store.kings_for_competition(conn, "comp1", 1)
     assert (king["hotkey"], king["final_score"], king["submitted_block"], king["copy_repo"]) == (None, -900.0, 600, None)
     assert store.get_competition(conn, "comp1")["seed_king"]["repository"] == "team/seed"
-
-
-@pytest.mark.asyncio
-async def test_missing_fingerprints_are_taken_from_the_seed_kings_runs(conn, admin_key, readable):
-    async with TestClient(TestServer(make_app(conn))) as client:
-        spec = seeded_spec(benchmarks=[{"name": "mmlu", "min_score": 0.5}])
-        assert (await client.post("/v1/competitions", json=spec, headers=AUTH)).status == 201
-    assert store.get_competition(conn, "comp1")["benchmarks"][0]["settings_fingerprint"] == "0123456789abcdef"
 
 
 @pytest.mark.asyncio
@@ -491,10 +485,9 @@ async def test_signed_create_accepts_signer_under_other_ss58_prefix(conn, monkey
     {"id": "x" * 65},
     {"benchmarks": [{"name": "mmlu", "min_score": 0.1}, {"name": "mmlu", "min_score": 0.2}]},
     {"benchmarks": [{"name": "mmlu", "min_score": 2}]},
-    {"benchmarks": [{"name": "mmlu", "min_score": 0}]},       # no fingerprint and no seed king
     {"emission_weight": float("nan")},
     {"competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": -1},
-    {"kl_corpus_id": "c1", "model_repo": "a/b"},             # KL on memory_gated without a gate
+    {"kl_corpus_id": None},                                  # no KL run: no measured GPU memory
 ])
 async def test_signed_create_rejects_bad_specs(conn, admin_signers, overrides):
     async with TestClient(TestServer(make_app(conn))) as client:

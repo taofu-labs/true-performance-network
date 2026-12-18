@@ -86,7 +86,6 @@ def benchmark(
         raise typer.Exit(1)
 
     wanted = [t.name for t in spec.benchmarks]
-    fingerprints = {t.name: t.settings_fingerprint for t in spec.benchmarks}
     if spec.kl_corpus_id:
         wanted.append(KL_RUN_NAME)
     if only:
@@ -154,16 +153,6 @@ def benchmark(
         except BillingError as e:
             console.print(f"[red]Quote failed for {name}: {e}[/red]")
             raise typer.Exit(1)
-        if name != KL_RUN_NAME:
-            got = quotes[name].settings_fingerprints.get(name)
-            if got != fingerprints[name]:
-                console.print(
-                    f"[red]{name} would run with settings {got or 'unknown'}, but {competition_id} "
-                    f"only accepts {fingerprints[name]}. Nothing was spent.[/red]"
-                )
-                for skipped in quotes[name].skipped_settings.get(name, []):
-                    console.print(f"[dim]  not applied to this model: {skipped}[/dim]")
-                raise typer.Exit(1)
 
     if not force_price:
         total_cents = sum(q.payable_cents for q in quotes.values())

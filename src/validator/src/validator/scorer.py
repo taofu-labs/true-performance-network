@@ -4,14 +4,14 @@ Scorer for TPN — nothing is downloaded or run in the validator process.
 Miners run their own benchmarks and KL comparison on the coordinator and submit
 the resulting run ids. This module verifies those runs really measured the
 submitted model, and reads every number it scores on out of them: benchmark
-scores, the KL fidelity multiplier, and the GPU memory the candidate took to
-load.
+scores, the KL fidelity multiplier, and the GPU weights + KV cache the candidate
+loaded with.
 """
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from common.models.competition import KL_RUN_NAME, CompetitionSpec, CompetitionType
+from common.models.competition import KL_RUN_NAME, BenchmarkPreset, CompetitionSpec, CompetitionType
 from common.models.submission import MinerSubmission
 from competition.benchmark_client import Coordinator, RunStatus, RunStatusCode
 from competition.scoring import final_score, kl_norm, passes_floors, passes_memory_cap
@@ -70,7 +70,7 @@ def verify_run(
     benchmark_name: str,
     run_id: str,
     status: RunStatus,
-    settings_fingerprint: Optional[str],
+    preset: BenchmarkPreset,
 ) -> RunVerification:
     """
     Check a coordinator run really benchmarked the model this submission names.
@@ -100,10 +100,12 @@ def verify_run(
     if item and item != "completed":
         return fail(f"benchmark '{benchmark_name}' did not complete in run (status={item})")
 
-    got = status.settings_fingerprints.get(benchmark_name)
-    if not settings_fingerprint or got != settings_fingerprint:
+    # The preset owns every score-affecting setting, so the run must have been ordered
+    # with the competition's preset at its exact version.
+    if status.benchmark_preset != (preset.id, preset.version):
+        got = "@".join(map(str, status.benchmark_preset)) if status.benchmark_preset else "no preset"
         return fail(
-            f"run settings {got or 'unknown'} are not the competition's {settings_fingerprint}: "
+            f"run used {got}, not the competition's preset {preset.id}@{preset.version}: "
             "run it with `tpn benchmark`"
         )
 
@@ -120,9 +122,6 @@ def verify_run(
         score=status.scores[benchmark_name],
         repo=status.repo or "",
         revision=status.revision or "",
-        # Suite-level: one model load serves every benchmark in the run. Absent
-        # on older runs, which is why the KL run is the authoritative source.
-        measured_memory_kb=(status.measured_memory_bytes or 0) // 1024,
     )
 
 
@@ -215,7 +214,7 @@ def verify_kl_run(
     # that reports none cannot be scored — the cap would silently pass.
     measured_bytes = status.measured_memory_bytes
     if not measured_bytes or measured_bytes <= 0:
-        return fail("KL run reported no measured GPU memory for the candidate")
+        return fail("KL run reported no measured GPU memory (weights + KV cache) for the candidate")
 
     multiplier = kl_norm(float(quantile))
     return RunVerification(
@@ -246,7 +245,7 @@ def verify_candidate_runs(
     for task in spec.benchmarks:
         results.append(_verify_one(
             task.name, run_ids.get(task.name), coordinator,
-            lambda run_id, status, task=task: verify_run(submission, task.name, run_id, status, task.settings_fingerprint),
+            lambda run_id, status, task=task: verify_run(submission, task.name, run_id, status, spec.preset),
         ))
     if spec.kl_corpus_id:
         results.append(_verify_one(
@@ -272,14 +271,14 @@ def _verify_one(name, run_id, coordinator, verify) -> RunVerification:
 
 def measured_memory_kb(results: List[RunVerification]) -> int:
     """
-    The GPU memory figure to score on: the largest any *verified* run reported.
+    The GPU memory figure to score on: the verified KL run's, and only that.
 
-    The KL run is the authoritative one — it loads the submitted model against
-    the competition's base. Benchmark runs carry a suite-level figure too, so a
-    competition without a KL check still gets a number. Taking the maximum means
-    a candidate is held to its heaviest observed load, never its lightest.
+    Benchmark runs load the model at their own context (ruler_32k's KV cache
+    dwarfs ifeval's), so mixing them in would make the cap depend on which
+    benchmarks a competition picks. The KL run loads every candidate the same
+    way, so every candidate is measured against the same context.
     """
-    return max((r.measured_memory_kb for r in results if r.ok), default=0)
+    return next((r.measured_memory_kb for r in results if r.ok and r.benchmark == KL_RUN_NAME), 0)
 
 
 @dataclass
@@ -316,7 +315,7 @@ def evaluate_submission(
         return ev
     # 0 would pass any cap and make memory improvements divide by zero.
     if not ev.measured_memory_kb:
-        ev.reason = "no verified run reported the candidate's GPU memory"
+        ev.reason = "no verified KL run reported the candidate's GPU memory"
         return ev
     if not passes_memory_cap(ev.measured_memory_kb, spec):
         ev.reason = f"over memory cap: {ev.measured_memory_kb}KB > {spec.max_gpu_memory_kb}KB"

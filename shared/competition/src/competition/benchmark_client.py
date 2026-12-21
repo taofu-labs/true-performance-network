@@ -253,15 +253,15 @@ class HttpCoordinator:
         )
 
         if raw_status in ("completed", "cache_hit"):
-            scores = _extract_scores(data.get("result"), benchmark) or _extract_scores(data.get("result_summary"), benchmark)
-            scores = scores or _extract_item_scores(data)
+            scores = _extract_item_scores(data) or _extract_scores(data.get("result"), benchmark)
+            scores = scores or _extract_scores(data.get("result_summary"), benchmark)
             return RunStatus(run_id=run_id, status=RunStatusCode.COMPLETED, scores=scores, **progress_fields)
 
         # A suite run where some children succeeded and others failed. The run
         # is terminal, so it is reported COMPLETED with only the scores that
         # exist — per-benchmark verification decides what each child is worth.
         if raw_status == "partially_completed":
-            scores = _extract_scores(data.get("result"), benchmark) or _extract_item_scores(data)
+            scores = _extract_item_scores(data) or _extract_scores(data.get("result"), benchmark)
             return RunStatus(run_id=run_id, status=RunStatusCode.COMPLETED, scores=scores, **progress_fields)
 
         if raw_status in ("failed", "cancelled", "cleanup_failed"):

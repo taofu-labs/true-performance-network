@@ -65,8 +65,8 @@ ln -sf "$HOME/.local/share/truepn/bittensor-venv/bin/btcli" "$HOME/.local/bin/bt
 Clone the repo, then sync the workspace:
 
 ```bash
-git clone https://github.com/taofu-labs/tao-performance-network.git
-cd tao-performance-network
+git clone https://github.com/taofu-labs/true-performance-network.git
+cd true-performance-network
 uv sync
 ```
 
@@ -81,6 +81,8 @@ For a normal follower validator on mainnet, set:
 ```dotenv
 VALIDATOR_MODE=follower
 LEADER_VALIDATOR_URL=https://val0.trueperformancenetwork.com
+NETWORK=finney
+NETUID=65
 WALLET_COLDKEY=<coldkey>
 WALLET_HOTKEY=<hotkey>
 ```
@@ -110,7 +112,7 @@ validator. Running multiple leaders can produce conflicting kings.
 | Variable | Default | Description |
 |---|---|---|
 | `NETWORK` | `finney` | Chain endpoint or `ws://...` |
-| `NETUID` | `0` | Subnet UID (`65` on mainnet) |
+| `NETUID` | `0` | Subnet UID: `65` on mainnet, `533` on testnet. Always set it |
 | `WALLET_PATH` | (bittensor default) | Override wallet directory |
 | `LAUNCH_HEALTH` | `False` | Set `True` to enable health endpoint on port 9100 |
 | `BENCHMARK_BACKEND` | `mock` | `http` for real coordinator calls; `mock` for offline runs |
@@ -135,7 +137,7 @@ user's runs — so treat this key as a privileged credential.
 
 When a submission takes the hill, the leader downloads its `.gguf` once and
 copies it, with a model card, into `HF_KING_ORG` as a private repo named
-`tpn-<competition>-v<version>-w<n>`, the version's n-th winner. It is made public after the
+`<competition>-v<version>-w<n>`, the version's n-th winner. It is made public after the
 competition's `king_private_blocks`. This needs disk for one model at a time and
 the bandwidth to move it twice.
 
@@ -170,10 +172,10 @@ Pass extra args after `--`:
 When `LAUNCH_HEALTH=True`, the validator exposes:
 
 ```
-GET http://0.0.0.0:9100/health
+GET http://127.0.0.1:9100/health
 ```
 
-Returns `{"status": "healthy", "timestamp": ...}`. Port configurable via `VALIDATOR_HEALTH_PORT`.
+Returns `{"status": "healthy", "timestamp": ...}`. Host and port: `VALIDATOR_HEALTH_HOST`, `VALIDATOR_HEALTH_PORT`.
 
 ## Local state
 

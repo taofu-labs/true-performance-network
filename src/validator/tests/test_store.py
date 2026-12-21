@@ -101,13 +101,13 @@ def test_crown_builds_king_history_and_drops_the_token(tmp_path):
     store.crown(conn, first, 100, 0.5, 900, {"mmlu": 0.5})
 
     second = store.insert_submission(conn, make_submission("b", hf_token="t"), "hk1", submitted_block=150)
-    store.crown(conn, second, 160, 0.6, 800, copy_repo="org/tpn-comp1-v1-w1", publish_at_block=7360)
+    store.crown(conn, second, 160, 0.6, 800, copy_repo="org/comp1-v1-w1", publish_at_block=7360)
 
     kings = store.kings_for_competition(conn, "comp1", 1)
     assert [(k["hotkey"], k["final_score"], k["measured_memory_kb"], k["submitted_block"]) for k in kings] == [
         (None, 0.5, 900, 0), ("hk1", 0.6, 800, 150),
     ]
-    assert kings[-1]["copy_repo"] == "org/tpn-comp1-v1-w1"
+    assert kings[-1]["copy_repo"] == "org/comp1-v1-w1"
     assert store.get_submission(conn, second)["status"] == "king"
     assert store.get_submission(conn, first)["is_seed"] is True
     assert store.get_hf_token(conn, second) is None

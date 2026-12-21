@@ -370,12 +370,11 @@ async def test_seed_king_is_verified_at_creation_and_crowned_without_a_copy(conn
     async with TestClient(TestServer(make_app(conn))) as client:
         resp = await client.post("/v1/competitions", json=seeded_spec(0.4), headers=AUTH)
         assert resp.status == 422 and "below benchmark floors" in (await resp.json())["error"]
-        resp = await client.post("/v1/competitions", json=seeded_spec(repository="team/private"), headers=AUTH)
-        assert resp.status == 422 and "public" in (await resp.json())["error"]
         assert store.list_competitions(conn) == []
 
         assert (await client.post("/v1/competitions", json=seeded_spec(), headers=AUTH)).status == 201
         assert (await client.get("/v1/competitions/comp1")).status == 200
+    assert readable == []
     [king] = store.kings_for_competition(conn, "comp1", 1)
     assert (king["hotkey"], king["final_score"], king["submitted_block"], king["copy_repo"]) == (None, -900.0, 600, None)
     assert store.get_competition(conn, "comp1")["seed_king"]["repository"] == "team/seed"

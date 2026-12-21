@@ -242,22 +242,29 @@ def build_request(repository: str, revision: str, file: str, benchmark: str, pre
 COMPARISON_QUOTE_PATH = "/comparisons/quote"
 COMPARISON_SUBMIT_PATH = "/comparisons"
 
-# Quantization tag in a GGUF filename, e.g. Model-Q4_K_M.gguf, Model-IQ3_XXS.gguf.
+_GGUF_SHARD_SUFFIX = re.compile(r"-\d+-of-\d+\.gguf$", re.IGNORECASE)
+_GGUF_TENSOR_OVERRIDE = re.compile(
+    r"[._-](?:head|output|embed(?:dings?)?|emb|token[._-]?embd)[._-][A-Z0-9_]+(?=$|[._-])", re.IGNORECASE
+)
 _GGUF_QUANTIZATION = re.compile(
-    r"-((?:I?Q\d[0-9_A-Z]*)|F16|F32|BF16|MXFP4|NVFP4)\.gguf$", re.IGNORECASE
+    r"(?:^|[._-])((?:I?Q|TQ)\d(?:_[A-Z0-9]+)*|BF16|F16|F32|(?:MX|NV)FP\d(?:_[A-Z0-9]+)*)(?=$|[._-])", re.IGNORECASE
 )
 
 
 def gguf_quantization(file: str) -> Optional[str]:
     """
-    Quantization tag of a GGUF filename, or None when it carries no tag.
+    Quantization tag of a GGUF filename, or None when it carries no tag: the
+    last separator-bounded token (`…-IQ4_XS-Q5mix.gguf` -> IQ4_XS), read the way
+    the Workbench reads it (src/gguf.js quantization_from_path).
 
-    A repo holding several GGUF variants needs this to disambiguate which one
-    model_files selects; a single-variant repo, or one whose quantization the
-    service cannot read from metadata, rejects an explicit value instead.
+    The service rejects a tag that differs from its own reading, and one it
+    cannot read at all; a repo holding several GGUF variants requires it.
     """
-    match = _GGUF_QUANTIZATION.search(file)
-    return match.group(1).upper() if match else None
+    stem = _GGUF_SHARD_SUFFIX.sub("", file.rsplit("/", 1)[-1])
+    stem = re.sub(r"\.gguf$", "", stem, flags=re.IGNORECASE)
+    stem = _GGUF_TENSOR_OVERRIDE.sub("", stem)
+    matches = _GGUF_QUANTIZATION.findall(stem)
+    return matches[-1].upper() if matches else None
 
 
 def build_comparison_request(

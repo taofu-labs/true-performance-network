@@ -89,7 +89,7 @@ class CompetitionSpec(BaseModel):
     king_private_blocks: int = 7200
 
     # The team's model to beat: verified like any submission when this version is
-    # created, must be in a public repo, and is never copied. Its share goes to
+    # created, and is never copied. Its share goes to
     # seed_king.hotkey, or burns without one.
     seed_king: Optional[SeedKing] = None
 

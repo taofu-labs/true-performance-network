@@ -19,7 +19,7 @@ class KingRepoAccessError(Exception):
 
 def dest_repo(org: str, competition_id: str, version: int, winner_number: int) -> str:
     """winner_number counts this version's miner kings from 1; the seed is not one."""
-    return f"{org}/tpn-{competition_id}-v{version}-w{winner_number}"
+    return f"{org}/{competition_id}-v{version}-w{winner_number}"
 
 
 def copy_king(

@@ -278,6 +278,20 @@ def test_http_poll_populates_verification_fields():
     assert status.scores == {"mmlu": 0.71}
 
 
+def test_http_poll_reads_parallel_lane_suite_scores_from_items():
+    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
+    item = lambda name, score: {"benchmark": name, "status": "completed",
+                                "result": {"score": score, "metrics": {}, "samples": 10, "benchmark": name}}
+    http._session.get = lambda *a, **k: _FakeResp(_status_body(
+        benchmark="fluid_knowledge", benchmarks=["fluid_knowledge", "ifeval"],
+        result={"execution_policy": "parallel_lanes", "execution_lane_count": 2, "benchmark_count": 2,
+                "succeeded_count": 2, "failed_count": 0, "benchmarks": [], "vram": None},
+        benchmark_items=[item("fluid_knowledge", 0.6886), item("ifeval", 0.8550)],
+    ))
+
+    assert http.poll("r3510").scores == {"fluid_knowledge": 0.6886, "ifeval": 0.8550}
+
+
 def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     """A suite where some children succeeded and others failed is terminal.
     Treating it as still-running would hang verification until the cutoff."""

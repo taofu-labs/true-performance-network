@@ -13,6 +13,7 @@ from competition.billing_client import (
     BillingError,
     Order,
     build_request,
+    gguf_quantization,
 )
 
 PRESET = {"id": "comp", "version": 3}
@@ -248,3 +249,20 @@ def test_build_request_pins_the_artifact_and_sends_only_the_preset_for_settings(
         "preset": {"id": "comp", "version": 3},
     }
     assert "quantization" not in build_request("user/repo", "a" * 40, "model.gguf", "mmlu", PRESET)
+
+
+@pytest.mark.parametrize("file, expected", [
+    ("gemma-4-E4B-it-IQ4_XS-Q5mix.gguf", "IQ4_XS"),
+    ("model-Q4_K_M.gguf", "Q4_K_M"),
+    ("model-Q4_K_M-imat.gguf", "Q4_K_M"),
+    ("model.q8_0.gguf", "Q8_0"),
+    ("Model-UD-IQ2_M.gguf", "IQ2_M"),
+    ("model-TQ1_0-head-F16.gguf", "TQ1_0"),
+    ("model-Q4_K_M-00001-of-00002.gguf", "Q4_K_M"),
+    ("sub/dir/model-BF16.gguf", "BF16"),
+    ("model-MXFP4_MOE.gguf", "MXFP4_MOE"),
+    ("my-q5mix.gguf", None),
+    ("model.gguf", None),
+])
+def test_gguf_quantization_reads_the_filename_like_the_workbench(file, expected):
+    assert gguf_quantization(file) == expected

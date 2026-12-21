@@ -139,7 +139,7 @@ def creation_errors(spec: CompetitionSpec, current_block: int) -> list[str]:
     Kept out of CompetitionSpec so already-stored specs keep loading unchanged.
     """
     errors = []
-    # The id names the king copies' HF repos (tpn-{id}-v{n}-w{n}): HF allows 96 chars, no '--' or '..'.
+    # The id names the king copies' HF repos ({id}-v{n}-w{n}): HF allows 96 chars, no '--' or '..'.
     if not COMPETITION_ID.match(spec.id) or len(spec.id) > 64 or "--" in spec.id or ".." in spec.id:
         errors.append("id must be up to 64 letters, numbers, dots, underscores or single hyphens")
     if spec.start_block <= current_block:
@@ -453,14 +453,6 @@ class LeaderApiMixin:
         seed, ev = None, None
         if spec.seed_king:
             seed = MinerSubmission(competition_id=spec.id, version=spec.version, **spec.seed_king.model_dump(exclude={"hotkey"}))
-            try:
-                readable = await asyncio.to_thread(check_file_readable, seed.repository, seed.file,
-                                                   seed.huggingface_revision)
-            except Exception as e:
-                return web.json_response({"error": f"seed_king: HuggingFace unreachable: {e}"}, status=503)
-            if not readable:
-                return web.json_response({"error": "seed_king: file is not readable in a public repo "
-                                                   "at that revision"}, status=422)
             ev = await asyncio.to_thread(evaluate_submission, seed, spec, self._get_coordinator())
             if ev.retry:
                 return web.json_response({"error": f"seed_king: {ev.reason}"}, status=503)

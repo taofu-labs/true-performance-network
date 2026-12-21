@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Bittensor wallet
-- HuggingFace account with write access
+- HuggingFace account; `tpn upload` asks for a write token if you are not logged in
 - Benchmark service account with credits, an API key and a stored HuggingFace token
 
 ## Install CLI
@@ -39,6 +39,10 @@ tpn competitions --all   # include inactive
 Uploads your `.gguf` file to a private HF repo and saves upload metadata locally
 (repo, file, immutable revision, sha256).
 
+Keep one `.gguf` per repo, or give each file a quantization tag in its name
+(`…-IQ4_XS.gguf`, `…-IQ4_XS-mix.gguf`): the benchmark service refuses an untagged
+file in a repo with several.
+
 ```bash
 tpn upload ./my-model.gguf \
   --repo my-model-q4 \
@@ -68,11 +72,11 @@ export BENCHMARK_HF_TOKEN_ID=<stored token id>
 tpn benchmark --wallet <coldkey> --competition <competition-id>
 ```
 
-This quotes everything the competition requires — every benchmark, plus the
-**KL check** if the competition configures one — shows the total price against
-your available credit, and, once you confirm, submits each run against exactly
-the repo, revision and `.gguf` file you uploaded in step 3. Run ids are saved to
-your competition config as each one succeeds, ready for `tpn submit`.
+This quotes everything the competition requires (every benchmark plus the
+**KL check**), shows the total against your available credit and, once you
+confirm, orders each run against exactly the repo, revision and `.gguf` file you
+uploaded in step 3. Run ids are saved to your competition config as each one
+succeeds, ready for `tpn submit`.
 
 The quote table labels each run so you can see what you are paying for:
 
@@ -88,8 +92,8 @@ The quote table labels each run so you can see what you are paying for:
 Total: $11.56  Available credit: $100.00
 ```
 
-Re-quoting the same model hits the service's identity cache, so iterating on an
-unchanged model does not pay twice.
+A run identical to one you already paid for (same model, benchmark and
+settings) reuses that result for free; the quote marks it `cached result`.
 
 The command returns as soon as each run has an id; it does not wait for the
 benchmarks to finish.
@@ -100,7 +104,7 @@ benchmarks to finish.
 | `--only mmlu,gsm8k` | Run just these (`--only kl` runs the KL check alone) |
 | `--rerun` | Re-run benchmarks that already have a saved run id |
 | `--yes` | Skip the price confirmation prompt |
-| `--force-price` | Accept the current price without confirming the quote |
+| `--force-price` | Order at the current price without quoting first |
 
 If a quote fails with "…was not found on Hugging Face, or it is private", the
 token id is missing or the token cannot read the repo.
@@ -118,14 +122,16 @@ Every run must have **completed** before you submit: a run still in progress
 gets the submission rejected. Check progress in the benchmark service GUI.
 
 Driving the benchmark service directly is also fine: `tpn submit --runs`
-accepts run ids from any source, as long as each run used the competition's
-preset (`"preset": {"id": ..., "version": ...}` in the request) and nothing
-that changes its settings.
+accepts run ids from any source, as long as each benchmark run used the
+competition's preset (`"preset": {"id": ..., "version": ...}` in the request)
+and nothing that changes its settings, and the KL run is a `fidelity-v1`
+comparison with `"reference": "transformers"` against the competition's
+`model_repo` on its platform corpus (`kl_corpus_id`).
 
 #### The KL check
 
-If `tpn competitions` shows a **KL check** for the competition, one of your runs
-is a *comparison* rather than a benchmark: it measures how far your quantization
+Every competition has a **KL check**: one of your runs is a *comparison* rather
+than a benchmark: it measures how far your quantization
 moved the model's output distribution away from the competition's base model, on
 a private corpus whose text is never published.
 
@@ -149,7 +155,8 @@ includes the KL run by default and `tpn submit` asks for it if it is missing.
 You do not report your model's memory usage. The benchmark service loads your
 model in the KL run and reads llama.cpp's buffer sizes, and the validator scores
 **weights + KV cache** on the GPU from that run. A competition with a memory cap
-enforces it against that figure.
+enforces it against that figure. The KV cache is set by the runner (context
+length, f16), so only your weights change it.
 
 The runner's compute buffer is left out: it is sized by the runner (batch ×
 vocabulary logits), not by your quantization. Tensors llama.cpp keeps in host
@@ -174,7 +181,7 @@ input. To supply them yourself:
 
 ```bash
 tpn submit -w <coldkey> -c <competition-id> \
-  --runs '[{"b":"mmlu","r":"r1234"},{"b":"hellaswag","r":"r1235"}]'
+  --runs '[{"b":"ifeval","r":"r1234"},{"b":"kl","r":"r1235"}]'
 ```
 
 A run id is either the service's short id (`r1234`) or the full UUID.
@@ -234,9 +241,10 @@ For local development or non-standard setups, all commands accept these global f
 | `--leader-url` | `https://val0.trueperformancenetwork.com` | Override leader validator API (serves competition configs) |
 | `--block-time` | `12.0` | Seconds per block, for time estimates (use `0.25` for localnet) |
 
-`tpn benchmark` additionally takes `--billing-url`
-(default `https://bench.trueperformancenetwork.com/api/v1`) and
-`--api-key` (`$BENCHMARK_API_KEY`) and `--hf-token-id` (`$BENCHMARK_HF_TOKEN_ID`) after the subcommand.
+`tpn benchmark` additionally takes `--billing-url` (`$BENCHMARK_BILLING_URL`,
+default `https://bench.trueperformancenetwork.com/api/v1`), `--api-key`
+(`$BENCHMARK_API_KEY`) and `--hf-token-id` (`$BENCHMARK_HF_TOKEN_ID`) after the
+subcommand.
 
 Example:
 ```bash

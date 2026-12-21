@@ -106,7 +106,8 @@ first: `limit` per page (default 100, max 500), next page with `before=<next_bef
 
 `POST /v1/competitions` — create a new competition (version 1). `start_block` must
 be in the future; the id is up to 64 letters, digits, `.`, `_` or single `-` (it
-names the king copies' HF repos). 409 if the id exists. Version numbers are never
+names the king copies' HF repos). `kl_corpus_id` and `model_repo` are required: the
+KL run is the only source of a candidate's measured memory. 409 if the id exists. Version numbers are never
 reused, even after a forced delete.
 
 Every spec pins a Workbench `preset` (`{"id", "version"}`). A benchmark run is accepted
@@ -117,8 +118,8 @@ deploy that changes a default does not invalidate runs; a new preset version doe
 A spec may carry a `seed_king`: the team's model to beat, in the same shape as a
 submission (`repository`, `file`, `file_sha256`, `huggingface_revision`, `runs`),
 plus an optional payout `hotkey` (any ss58 prefix, stored as the metagraph shows it).
-It is verified when the version is created, exactly like a miner submission, and
-its file must be readable without a token (public repo); otherwise nothing is
+It is verified when the version is created, exactly like a miner submission (its
+repo may still be private; make it public right after); otherwise nothing is
 stored (422, or 503 if the coordinator is unreachable). It becomes the version's
 first king, dated `start_block`, and is never copied. Until a miner takes the hill its
 share is paid to `hotkey`, or burned without one or while that hotkey is unregistered. To change it

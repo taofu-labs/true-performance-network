@@ -13,7 +13,7 @@ console = Console()
 
 
 def register(
-    coldkey: str = typer.Option(..., prompt=True, help="Bittensor wallet name"),
+    coldkey: str = typer.Option(..., "--wallet", "--coldkey", "-w", prompt=True, help="Bittensor wallet name"),
     hotkey: str = typer.Option("default", prompt=True, help="Hotkey name"),
 ):
     """Register your hotkey on the TAO Performance Network subnet."""

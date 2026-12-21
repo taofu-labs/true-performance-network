@@ -2,7 +2,7 @@
 Miner-side billing API client.
 
 Miners pay for their own benchmark runs through the benchmark service's billing
-API. The run id this returns is what goes on chain, so the important behaviours
+API. The run id this returns is what the miner submits, so the important behaviours
 are: the right value is extracted, and money-related failures surface clearly
 rather than being swallowed.
 """
@@ -13,7 +13,10 @@ from competition.billing_client import (
     BillingError,
     Order,
     build_request,
+    gguf_quantization,
 )
+
+PRESET = {"id": "comp", "version": 3}
 
 
 class FakeResponse:
@@ -77,7 +80,7 @@ def test_quote_extracts_price_and_confirmation_token(monkeypatch):
         "quote_confirmation_token": "signed-token",
     }), monkeypatch)
 
-    quote = client.quote(build_request("user/repo", "a" * 40, "m.gguf", "mmlu"))
+    quote = client.quote(build_request("user/repo", "a" * 40, "m.gguf", "mmlu", PRESET))
     assert quote.charged_cents == 650
     assert quote.available_credit_cents == 5000
     assert quote.confirmation_token == "signed-token"
@@ -156,12 +159,12 @@ def test_unreachable_service_is_reported_as_such():
     client._session.request = boom
 
     with pytest.raises(BillingError) as exc:
-        client.capabilities()
+        client.order_status("o1")
     assert exc.value.code == "unreachable"
 
 
 # ---------------------------------------------------------------------------
-# Waiting for the run id — the value that goes on chain
+# Waiting for the run id — the value the miner submits
 # ---------------------------------------------------------------------------
 
 def test_order_status_reads_run_id_from_coordinator_status(monkeypatch):
@@ -178,9 +181,8 @@ def test_order_status_reads_run_id_from_coordinator_status(monkeypatch):
     assert order.short_id == "r1234"
 
 
-def test_commit_id_prefers_the_short_id():
-    """Short ids cost far less in a TLE-encrypted chain commitment."""
-    assert Order(id="o", status="queued", run_id="uuid-1", short_id="r5").commit_id == "r5"
+def test_run_ref_prefers_the_short_id():
+    assert Order(id="o", status="queued", run_id="uuid-1", short_id="r5").run_ref == "r5"
 
 
 def test_wait_for_run_id_polls_until_the_id_appears(monkeypatch):
@@ -199,7 +201,7 @@ def test_wait_for_run_id_polls_until_the_id_appears(monkeypatch):
 
     client.order_status = fake_status
     order = client.wait_for_run_id("o1", timeout=60)
-    assert order.commit_id == "r777"
+    assert order.run_ref == "r777"
     assert polls["n"] == 3
 
 
@@ -235,18 +237,32 @@ def test_wait_for_run_id_times_out(monkeypatch):
 # build_request
 # ---------------------------------------------------------------------------
 
-def test_build_request_pins_the_exact_committed_artifact():
-    """Validators verify repo, revision and file against the commit, so all
-    three must be pinned — a run against "main" would fail verification."""
-    request = build_request("user/repo", "a" * 40, "model-Q4.gguf", "mmlu")
-    assert request["huggingface_repo"] == "user/repo"
-    assert request["huggingface_revision"] == "a" * 40
-    assert request["model_files"] == ["model-Q4.gguf"]
-    assert request["model_format"] == "gguf"
-    assert request["benchmark"] == "mmlu"
+def test_build_request_pins_the_artifact_and_sends_only_the_preset_for_settings():
+    request = build_request("user/repo", "a" * 40, "model-Q4.gguf", "mmlu", PRESET)
+    assert request == {
+        "huggingface_repo": "user/repo",
+        "huggingface_revision": "a" * 40,
+        "model_format": "gguf",
+        "model_files": ["model-Q4.gguf"],
+        "quantization": "Q4",
+        "benchmark": "mmlu",
+        "preset": {"id": "comp", "version": 3},
+    }
+    assert "quantization" not in build_request("user/repo", "a" * 40, "model.gguf", "mmlu", PRESET)
 
 
-def test_build_request_selects_pinned_fluid_epoch():
-    request = build_request("user/repo", "a" * 40, "m.gguf", "fluid_knowledge", fluid_epoch_id="epoch-000001-r7")
-    assert request["benchmark"] == "fluid_knowledge:epoch-000001-r7"
-    assert build_request("user/repo", "a" * 40, "m.gguf", "fluid_knowledge")["benchmark"] == "fluid_knowledge"
+@pytest.mark.parametrize("file, expected", [
+    ("gemma-4-E4B-it-IQ4_XS-Q5mix.gguf", "IQ4_XS"),
+    ("model-Q4_K_M.gguf", "Q4_K_M"),
+    ("model-Q4_K_M-imat.gguf", "Q4_K_M"),
+    ("model.q8_0.gguf", "Q8_0"),
+    ("Model-UD-IQ2_M.gguf", "IQ2_M"),
+    ("model-TQ1_0-head-F16.gguf", "TQ1_0"),
+    ("model-Q4_K_M-00001-of-00002.gguf", "Q4_K_M"),
+    ("sub/dir/model-BF16.gguf", "BF16"),
+    ("model-MXFP4_MOE.gguf", "MXFP4_MOE"),
+    ("my-q5mix.gguf", None),
+    ("model.gguf", None),
+])
+def test_gguf_quantization_reads_the_filename_like_the_workbench(file, expected):
+    assert gguf_quantization(file) == expected

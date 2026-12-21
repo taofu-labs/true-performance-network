@@ -1,3 +1,4 @@
+import json
 import requests
 import pytest
 
@@ -11,29 +12,20 @@ from competition.benchmark_client import (
 )
 
 
-def test_mock_coordinator_submit_is_deterministic():
+def test_mock_coordinator_serves_only_the_seeded_runs(monkeypatch, tmp_path):
+    runs = tmp_path / "runs.json"
+    runs.write_text(json.dumps({
+        "r1": {"repo": "user/repo", "revision": "b" * 40, "file": "m.gguf", "file_sha256": "c" * 64,
+               "benchmark": "mmlu", "score": 0.7, "measured_memory_bytes": 1024},
+        "r2": {"repo": "user/repo", "revision": "b" * 40, "file": "m.gguf", "status": "running"},
+    }))
+    monkeypatch.setenv("MOCK_RUNS_FILE", str(runs))
     c = MockCoordinator()
-    run_id_a = c.submit("user/model", "a" * 40, "mmlu")
-    run_id_b = c.submit("user/model", "a" * 40, "mmlu")
-    assert run_id_a == run_id_b
-
-
-def test_mock_coordinator_poll_transitions_running_then_completed():
-    c = MockCoordinator()
-    run_id = c.submit("user/model", "a" * 40, "mmlu")
-    statuses = [c.poll(run_id).status for _ in range(3)]
-    assert statuses[0] == RunStatusCode.RUNNING
-    assert statuses[-1] == RunStatusCode.COMPLETED
-
-
-def test_mock_coordinator_poll_unknown_run_id_fails():
-    c = MockCoordinator()
-    status = c.poll("00000000-0000-0000-0000-000000000000")
-    assert status.status == RunStatusCode.FAILED
-
-
-def test_mock_coordinator_list_benchmarks_contains_expected():
-    assert "mmlu" in MockCoordinator().list_benchmarks()
+    done = c.poll("r1")
+    assert done.status == RunStatusCode.COMPLETED and done.scores == {"mmlu": 0.7}
+    assert (done.repo, done.model_files, done.file_hashes) == ("user/repo", ["m.gguf"], {"m.gguf": ("sha256", "c" * 64)})
+    assert c.poll("r2").status == RunStatusCode.RUNNING
+    assert c.poll("r404").status == RunStatusCode.FAILED
 
 
 def test_extract_scores_lm_eval_nested_shape():
@@ -92,6 +84,21 @@ def test_http_coordinator_poll_cache_hit_is_completed():
     status = http.poll("run1")
     assert status.status == RunStatusCode.COMPLETED
     assert status.scores == {"gsm8k": 0.9}
+
+
+def test_http_coordinator_model_card_publishes_and_returns_the_markdown():
+    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
+    sent = {}
+
+    def post(url, **kwargs):
+        sent.update(url=url, **kwargs)
+        return _FakeResp({"markdown": "# card", "published": True})
+    http._session.post = post
+
+    assert http.model_card(["r1", "r2"], {"name": "x"}) == "# card"
+    assert sent["url"] == "http://example.invalid/admin/model-cards"
+    assert sent["json"] == {"run_ids": ["r1", "r2"], "overrides": {"name": "x"}, "publish": True}
+    assert sent["headers"] == {"Accept": "application/json"}
 
 
 def test_http_coordinator_poll_cancelled_is_failed():
@@ -155,41 +162,18 @@ def _http_error(status_code, headers=None):
     return requests.HTTPError(response=_FakeErrorResp(status_code, headers))
 
 
-def test_http_coordinator_submit_retries_429_then_succeeds(monkeypatch):
-    """C11-C14 finding #3: a submit 429 (coordinator backpressure) must be
-    retried, not treated as an immediate participant failure."""
+def test_http_coordinator_poll_does_not_retry_an_unknown_run(monkeypatch):
+    """A 404 is the miner's bad run id: it must surface at once, not after backoff."""
     http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
-    monkeypatch.setattr("competition.benchmark_client.SUBMIT_RETRY_BASE_DELAY", 0.0)
-    monkeypatch.setattr("time.sleep", lambda s: None)
-
     calls = {"n": 0}
 
-    def fake_post(*a, **k):
+    def fake_get(*a, **k):
         calls["n"] += 1
-        if calls["n"] == 1:
-            raise _http_error(429, headers={"Retry-After": "0"})
-        return _FakeResp({"run_id": "run-ok"})
+        raise _http_error(404)
 
-    monkeypatch.setattr(http._session, "post", fake_post)
-    run_id = http.submit("user/repo", "a" * 40, "mmlu")
-    assert run_id == "run-ok"
-    assert calls["n"] == 2
-
-
-def test_http_coordinator_submit_does_not_retry_terminal_4xx(monkeypatch):
-    """Auth failure / malformed request / etc must stay terminal — no retry,
-    exception propagates so the caller can skip the participant."""
-    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
-
-    calls = {"n": 0}
-
-    def fake_post(*a, **k):
-        calls["n"] += 1
-        raise _http_error(401)
-
-    monkeypatch.setattr(http._session, "post", fake_post)
+    monkeypatch.setattr(http._session, "get", fake_get)
     with pytest.raises(requests.HTTPError):
-        http.submit("user/repo", "a" * 40, "mmlu")
+        http.poll("r1")
     assert calls["n"] == 1
 
 
@@ -216,7 +200,7 @@ def test_http_coordinator_poll_retries_503_then_succeeds(monkeypatch):
 # Model identity extraction
 #
 # These fields are what bind a miner-supplied run id to the model they
-# committed on chain. Without them a run id proves nothing.
+# submitted. Without them a run id proves nothing.
 # ---------------------------------------------------------------------------
 
 def _status_body(**overrides):
@@ -294,6 +278,20 @@ def test_http_poll_populates_verification_fields():
     assert status.scores == {"mmlu": 0.71}
 
 
+def test_http_poll_reads_parallel_lane_suite_scores_from_items():
+    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
+    item = lambda name, score: {"benchmark": name, "status": "completed",
+                                "result": {"score": score, "metrics": {}, "samples": 10, "benchmark": name}}
+    http._session.get = lambda *a, **k: _FakeResp(_status_body(
+        benchmark="fluid_knowledge", benchmarks=["fluid_knowledge", "ifeval"],
+        result={"execution_policy": "parallel_lanes", "execution_lane_count": 2, "benchmark_count": 2,
+                "succeeded_count": 2, "failed_count": 0, "benchmarks": [], "vram": None},
+        benchmark_items=[item("fluid_knowledge", 0.6886), item("ifeval", 0.8550)],
+    ))
+
+    assert http.poll("r3510").scores == {"fluid_knowledge": 0.6886, "ifeval": 0.8550}
+
+
 def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     """A suite where some children succeeded and others failed is terminal.
     Treating it as still-running would hang verification until the cutoff."""
@@ -315,24 +313,30 @@ def test_http_poll_partially_completed_is_terminal_with_partial_scores():
     assert status.item_status == {"mmlu": "completed", "gsm8k": "failed"}
 
 
-def test_mock_coordinator_serves_identity_matching_what_was_submitted():
-    """The mock has to support verification end to end offline, otherwise
-    nothing below the HTTP layer can be tested without a network."""
-    c = MockCoordinator()
-    run_id = c.submit("user/repo", "b" * 40, "mmlu", ["model.gguf"])
-    for _ in range(3):
-        status = c.poll(run_id)
-
-    assert status.repo == "user/repo"
-    assert status.revision == "b" * 40
-    assert status.model_files == ["model.gguf"]
-    assert status.file_hashes["model.gguf"][0] == "sha256"
-    assert status.benchmarks == ["mmlu"]
-    assert status.item_status == {"mmlu": "completed"}
-
-
-def test_extract_model_identity_reads_fluid_epoch():
+def test_extract_model_identity_reads_fluid_practice():
     from competition.benchmark_client import _extract_model_identity
-    data = {"benchmark": "fluid_knowledge", "result": {"fluid_epoch": {"epoch_id": "epoch-000001-r7", "manifest_digest": "f" * 64}}}
-    assert _extract_model_identity(data)["fluid_epoch_id"] == "epoch-000001-r7"
-    assert _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})["fluid_epoch_id"] is None
+    data = {"benchmark": "fluid_knowledge", "quote": {
+        "fluid_epoch": {"epoch_id": "epoch-000001-r7", "ranking_eligible": False},
+    }}
+    assert _extract_model_identity(data)["fluid_practice"] is True
+    plain = _extract_model_identity({"benchmark": "mmlu", "result": {"mmlu": 0.7}})
+    assert plain["fluid_practice"] is False
+
+@pytest.mark.parametrize("stamp, expected", [
+    ({"id": "tpn-comp", "version": 1, "name": "TPN competition"}, ("tpn-comp", 1)),
+    ({"id": "tpn-comp", "version": None, "name": None}, ("tpn-comp", None)),
+    (None, None),
+    ("tpn-comp", None),
+])
+def test_extract_model_identity_reads_the_runs_benchmark_preset(stamp, expected):
+    from competition.benchmark_client import _extract_model_identity
+    identity = _extract_model_identity({"benchmark": "mmlu", "benchmark_preset": stamp})
+    assert identity["benchmark_preset"] == expected
+
+
+def test_king_description_states_the_scored_kl_only_when_there_is_one():
+    from competition.benchmark_client import king_description
+    args = ("c1", 1, "m.gguf", 900)
+    assert "Scored KL" not in king_description(*args)
+    assert "- Scored KL: 0.1455 nats at P99" in king_description(*args, 0.1455, 0.8646)
+    assert "(KL score 0.8646)" in king_description(*args, 0.1455, 0.8646)

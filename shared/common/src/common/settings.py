@@ -20,19 +20,12 @@ BITTENSOR = os.getenv("BITTENSOR", "True") == "True"
 NETUID = int(os.getenv("NETUID", 0))
 NETWORK = os.getenv("NETWORK", "finney")
 
-# Validator role: "leader" runs chain scan/verification/score and serves the read API.
-# "follower" reads scoring results from a leader validator and sets weights from them.
+# Validator role: "leader" takes submissions, evaluates them and serves the API.
+# "follower" reads the live kings from the leader and sets the same weights.
 VALIDATOR_MODE: str = os.getenv("VALIDATOR_MODE", "leader")
 
-# HuggingFace — optional, only set on the validator that publishes the registry
-# If unset, registry publication is skipped silently
-HF_TOKEN: str | None = os.getenv("HF_TOKEN") or None
-HF_ORG: str | None = os.getenv("HF_ORG") or None
-
-# Benchmark coordinator
-BENCHMARK_BACKEND: str = os.getenv("BENCHMARK_BACKEND", "mock")  # "mock" | "http"
+# Benchmark coordinator (BENCHMARK_BACKEND and COORDINATOR_API_KEY are read by make_coordinator)
 COORDINATOR_BASE_URL: str = os.getenv("COORDINATOR_BASE_URL", "https://bench.trueperformancenetwork.com/api/coordinator")
-COORDINATOR_API_KEY: str | None = os.getenv("COORDINATOR_API_KEY") or None
 
 
 def configure_logging() -> None:

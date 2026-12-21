@@ -1,8 +1,8 @@
 """
 Miner-side client for the benchmark service's billing API.
 
-Miners run their own benchmarks and commit the resulting coordinator run ids on
-chain. This client drives the quote -> submit -> poll flow with a billing API
+Miners run their own benchmarks and submit the resulting coordinator run ids to
+the leader validator. This client drives the quote -> submit -> poll flow with a billing API
 key (`bapi_...`), issued from the benchmark service's Tokens page.
 
 Billing keys are scoped to `/api/v1` only: they cannot call the coordinator
@@ -17,7 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Optional
 
 import requests
 from loguru import logger
@@ -60,15 +60,15 @@ class Order:
     charged_cents: int = 0
     requires_admin_review: bool = False
     # Present once the coordinator has accepted the work. This is the value the
-    # miner commits on chain — not the order id.
+    # miner submits — not the order id.
     run_id: Optional[str] = None
     short_id: Optional[str] = None
     run_status: Optional[str] = None
     failure_reason: Optional[str] = None
 
     @property
-    def commit_id(self) -> Optional[str]:
-        """Run id to put on chain. Prefers the short id — it costs less payload."""
+    def run_ref(self) -> Optional[str]:
+        """Run id to submit. Prefers the short id (r123)."""
         return self.short_id or self.run_id
 
     @property
@@ -111,16 +111,6 @@ class BillingClient:
             return resp.json()
         except ValueError as e:
             raise BillingError("benchmark service returned a non-JSON response", code="bad_response") from e
-
-    # ── Capabilities ──────────────────────────────────────────────────────
-
-    def capabilities(self) -> dict:
-        """Supported benchmarks, engines and model formats."""
-        return self._call("GET", "/capabilities")
-
-    def account(self) -> dict:
-        """Current session/account, including available credit."""
-        return self._call("GET", "/me")
 
     # ── Quote / submit / poll ─────────────────────────────────────────────
 
@@ -212,7 +202,7 @@ class BillingClient:
         delay = 1.0
         while True:
             order = self.order_status(order_id)
-            if order.commit_id:
+            if order.run_ref:
                 return order
             if order.is_terminal:
                 raise BillingError(
@@ -230,54 +220,51 @@ class BillingClient:
             delay = min(delay * 2, poll_interval)
 
 
-def build_request(
-    repository: str,
-    revision: str,
-    file: str,
-    benchmark: str,
-    benchmark_engine: str = "lm_eval",
-    fluid_epoch_id: Optional[str] = None,
-) -> dict:
+def build_request(repository: str, revision: str, file: str, benchmark: str, preset: dict) -> dict:
     """
-    Build a benchmark request pinned to exactly the artifact a miner commits.
+    Build a benchmark request pinned to exactly the artifact a miner submits.
 
-    Validators verify the run's repo, revision and file against the on-chain
-    commit, so all three must be the committed ones — a run against `main`, or
-    against a different .gguf in the same repo, scores 0.0. Same for the Fluid
-    epoch a competition pins: the coordinator's `fluid_knowledge:<epoch_id>`
-    selector runs exactly that epoch instead of whatever is latest.
+    The leader verifies the run's repo, revision and file against the
+    submission, and its preset id and version against the competition's. The
+    preset owns every setting, so the request names nothing else.
     """
-    if fluid_epoch_id:
-        benchmark = f"{benchmark}:{fluid_epoch_id}"
     return {
         "huggingface_repo": repository,
         "huggingface_revision": revision,
         "model_format": "gguf",
         "model_files": [file],
-        "benchmark_engine": benchmark_engine,
+        **({"quantization": quantization} if (quantization := gguf_quantization(file)) else {}),
         "benchmark": benchmark,
+        "preset": {"id": preset["id"], "version": preset["version"]},
     }
 
 
 COMPARISON_QUOTE_PATH = "/comparisons/quote"
 COMPARISON_SUBMIT_PATH = "/comparisons"
 
-# Quantization tag in a GGUF filename, e.g. Model-Q4_K_M.gguf, Model-IQ3_XXS.gguf.
+_GGUF_SHARD_SUFFIX = re.compile(r"-\d+-of-\d+\.gguf$", re.IGNORECASE)
+_GGUF_TENSOR_OVERRIDE = re.compile(
+    r"[._-](?:head|output|embed(?:dings?)?|emb|token[._-]?embd)[._-][A-Z0-9_]+(?=$|[._-])", re.IGNORECASE
+)
 _GGUF_QUANTIZATION = re.compile(
-    r"-((?:I?Q\d[0-9_A-Z]*)|F16|F32|BF16|MXFP4|NVFP4)\.gguf$", re.IGNORECASE
+    r"(?:^|[._-])((?:I?Q|TQ)\d(?:_[A-Z0-9]+)*|BF16|F16|F32|(?:MX|NV)FP\d(?:_[A-Z0-9]+)*)(?=$|[._-])", re.IGNORECASE
 )
 
 
 def gguf_quantization(file: str) -> Optional[str]:
     """
-    Quantization tag of a GGUF filename, or None when it carries no tag.
+    Quantization tag of a GGUF filename, or None when it carries no tag: the
+    last separator-bounded token (`…-IQ4_XS-Q5mix.gguf` -> IQ4_XS), read the way
+    the Workbench reads it (src/gguf.js quantization_from_path).
 
-    A repo holding several GGUF variants needs this to disambiguate which one
-    model_files selects; a single-variant repo, or one whose quantization the
-    service cannot read from metadata, rejects an explicit value instead.
+    The service rejects a tag that differs from its own reading, and one it
+    cannot read at all; a repo holding several GGUF variants requires it.
     """
-    match = _GGUF_QUANTIZATION.search(file)
-    return match.group(1).upper() if match else None
+    stem = _GGUF_SHARD_SUFFIX.sub("", file.rsplit("/", 1)[-1])
+    stem = re.sub(r"\.gguf$", "", stem, flags=re.IGNORECASE)
+    stem = _GGUF_TENSOR_OVERRIDE.sub("", stem)
+    matches = _GGUF_QUANTIZATION.findall(stem)
+    return matches[-1].upper() if matches else None
 
 
 def build_comparison_request(

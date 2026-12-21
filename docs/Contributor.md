@@ -18,7 +18,7 @@ subnet and participants:
 
 This does in order:
 1. Starts subtensor via `docker/localnet/docker-compose.yml`
-2. Runs `scripts/setup-localnet.sh` — creates wallets (alice/bob/charlie), creates subnet on netuid 2, registers validator (bob) and miner (charlie), starts emissions
+2. Runs `scripts/setup-localnet.sh` — creates wallets (alice/bob/charlie/dave), creates subnet on netuid 2, registers validator (bob) and miners (charlie, dave), starts emissions. Registration is MEV-shielded with a 2 s window on fast blocks, so the script checks the metagraph after each attempt and retries
 3. Starts the validator with `TPN_DOTENV_PATH=.env.localnet --clean`, waits for its health endpoint (port 9100)
 4. Seeds the reference competition via `scripts/push_competition.py`, then leaves the validator running
 
@@ -29,6 +29,7 @@ Dev wallets are stored in `./wallets/` (not `~/.bittensor/wallets`).
 | `alice` | Subnet owner | `//Alice` |
 | `bob` | Validator | `//Bob` |
 | `charlie` | Miner | `//Charlie` |
+| `dave` | Second miner (to dethrone charlie) | `//Dave` |
 
 Chain endpoint: `ws://localhost:9946`  
 Netuid: `2`
@@ -61,19 +62,14 @@ Start validator manually against localnet:
 TPN_DOTENV_PATH=.env.localnet uv run --package validator python src/validator/main.py --clean
 ```
 
-Seed it with the reference competition (one-time, or after `--clean`) — this is what
-`dev.sh` runs automatically, `push_competition.py` upserts a single spec file by `id`:
+Create the reference competition (one-time, or after `--clean`) — this is what
+`dev.sh` runs automatically. `--start-in 10` makes it go live 10 blocks from now:
 
 ```bash
 ADMIN_API_KEY=localnet-dev-key uv run scripts/push_competition.py \
-  --leader-url http://localhost:9200 \
+  --leader-url http://localhost:9200 --start-in 10 \
   competitions/localnet/tpn-localnet.json
 ```
-
-`scripts/seed_competitions.py` is a separate, one-time bulk-migration script — it reads
-an `index.json` and POSTs every listed spec in a directory. Use it only when seeding a
-leader from scratch with the full mainnet competition set (`--dir competitions`), not
-for the single-file localnet iteration loop.
 
 ## CLI against localnet
 
@@ -92,47 +88,42 @@ uv run --package cli tpn \
   --wallet-path ./wallets \
   register --wallet charlie
 
-# Submit a commit
+# Submit (signed by charlie's hotkey, sent to the leader)
 uv run --package cli tpn \
-  --network ws://localhost:9946 \
-  --netuid 2 \
-  --block-time 0.300 \
   --leader-url http://localhost:9200 \
   --wallet-path ./wallets \
-  commit -w charlie -c tpn-localnet
+  submit -w charlie -c tpn-localnet
 ```
 
 ## Local competitions
 
 Competition config lives in the leader validator's SQLite store, not in this repo,
 served over `GET /v1/competitions` and written via the bearer-token-gated
-`POST /v1/competitions` (see `src/validator/README.md`). `competitions/` (including
-`competitions/localnet/`) is kept only as historical/seed reference — no running code
-reads it anymore.
+`POST /v1/competitions` (see `src/validator/README.md`).
+`competitions/localnet/tpn-localnet.json` is only the spec `dev.sh` pushes; the
+validator never reads this directory.
 
-To change a competition's parameters, re-POST its spec (equivalent to
-`push_competition.py`, shown above, or raw curl):
+A spec cannot be edited in place. To change a competition's parameters, add its next
+version; `--close-previous` closes the live version where the new one starts, and the
+new version starts with an empty hill:
 
 ```bash
-curl -X POST http://localhost:9200/v1/competitions \
-  -H "Authorization: Bearer localnet-dev-key" \
-  -H "Content-Type: application/json" \
-  -d @competitions/localnet/tpn-localnet.json
+ADMIN_API_KEY=localnet-dev-key uv run scripts/push_competition.py \
+  --leader-url http://localhost:9200 --start-in 10 --new-version --close-previous \
+  competitions/localnet/tpn-localnet.json
 ```
 
-This upserts by `id`, so editing the JSON file and re-running the command is the
-localnet iteration loop — no validator restart needed, but the CLI/follower client
-cache (`leader_config_client.py`, 10 min TTL) means changes may take a few minutes
-to show up unless you pass `--refresh` (CLI `competitions` command) or restart.
+The CLI's spec cache (`leader_config_client.py`, 10 min TTL) means changes may
+take a few minutes to show up unless you pass `--refresh` (CLI `competitions` command).
 
 ## Project structure
 
 ```
-competitions/          Competition index + specs (mainnet and localnet)
+competitions/          Localnet competition spec (pushed with scripts/push_competition.py)
 docker/                Docker configs (localnet subtensor)
 scripts/               Operational scripts (autoupdater, dev setup)
 shared/common/         Chain, models, settings shared by all packages
-shared/competition/    Competition specs, scoring, model store
+shared/competition/    Scoring and KOTH rule, coordinator client, HF checks and king copies
 src/cli/               Miner CLI (tpn)
 src/validator/         Validator
 install_cli.sh         Installs uv + the tpn CLI

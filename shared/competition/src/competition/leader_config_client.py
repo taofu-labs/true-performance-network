@@ -1,9 +1,5 @@
 """
 Fetches competition specs from a leader validator's public HTTP API.
-
-Drop-in replacement for the removed github_config.py — same function names/shapes,
-but keyed by a leader validator base_url (e.g. https://val0.trueperformancenetwork.com) instead
-of a path/URL to index.json.
 """
 import time
 from typing import Dict, List, Optional
@@ -14,9 +10,8 @@ from common.models.competition import CompetitionSpec
 from common.urls import validate_base_url
 
 _CACHE_TTL = 600
-# Hard ceiling on serving a stale cache when the leader is unreachable. Past this
-# the follower gets nothing and falls back to chain-copy weights rather than
-# scoring against specs that may have been edited or deleted hours ago.
+# Hard ceiling on serving a stale cache when the leader is unreachable: past it
+# the CLI shows nothing rather than specs that may have changed hours ago.
 _CACHE_MAX_STALE = 3600
 
 _cache: Dict[str, Dict[str, CompetitionSpec]] = {}
@@ -42,7 +37,7 @@ def get_all_competitions(
             logger.error(f"Competition fetch failed and cache is {age:.0f}s stale — serving no competitions")
         return []
 
-    new_cache = {spec.id: spec for spec in specs}
+    new_cache = {(spec.id, spec.version): spec for spec in specs}
     _cache[base_url] = new_cache
     _cache_time[base_url] = time.time()
     logger.info(f"Loaded {len(new_cache)} competitions")
@@ -54,23 +49,21 @@ def get_active_competitions(
     current_block: int,
     force_refresh: bool = False,
 ) -> List[CompetitionSpec]:
-    """Return all competitions active at the given block (OPEN, SCORING, or post-scoring distribution phase)."""
+    """Return every competition version live at the given block."""
     competitions = get_all_competitions(base_url=base_url, force_refresh=force_refresh)
-    return [c for c in competitions if c.is_active(current_block)]
+    return [c for c in competitions if c.is_live(current_block)]
 
 
 def get_competition_by_id(
     base_url: str,
     competition_id: str,
+    current_block: Optional[int] = None,
 ) -> Optional[CompetitionSpec]:
-    """Fetch a specific competition by ID, using cache if available."""
-    competitions = get_all_competitions(base_url=base_url)
-    return next((c for c in competitions if c.id == competition_id), None)
-
-
-def is_competition(base_url: str, competition_id: str) -> bool:
-    """Return True if a competition with the given ID exists."""
-    return get_competition_by_id(base_url=base_url, competition_id=competition_id) is not None
+    """The version live at current_block, else the latest version, using cache if
+    available. A queued next version must not shadow the one miners submit to."""
+    versions = [c for c in get_all_competitions(base_url=base_url) if c.id == competition_id]
+    live = [c for c in versions if current_block is not None and c.is_live(current_block)]
+    return max(live or versions, key=lambda c: c.version, default=None)
 
 
 def _fetch_all(base_url: str) -> Optional[List[CompetitionSpec]]:
@@ -78,8 +71,14 @@ def _fetch_all(base_url: str) -> Optional[List[CompetitionSpec]]:
     try:
         resp = requests.get(f"{validated}/v1/competitions", timeout=10)
         resp.raise_for_status()
-        data = resp.json()
-        return [CompetitionSpec.model_validate(item) for item in data.get("competitions", [])]
+        items = resp.json().get("competitions", [])
     except Exception as e:
         logger.error(f"Failed to fetch competitions from {validated}: {e}")
         return None
+    specs = []
+    for item in items:  # one bad spec must not hide the rest
+        try:
+            specs.append(CompetitionSpec.model_validate(item))
+        except ValueError as e:
+            logger.warning(f"Skipping competition {item.get('id')!r} v{item.get('version')}: {e}")
+    return specs

@@ -1,19 +1,20 @@
 import json
 import pathlib
-import sqlite3
 
 import pytest
 
-from common.models.competition import BenchmarkTask, CompetitionSpec
+from common.models.competition import BenchmarkPreset, BenchmarkTask, CompetitionSpec
 from common.models.submission import BenchmarkRun, MinerSubmission
 from competition.benchmark_client import RunStatus, RunStatusCode, _extract_model_identity
 from validator import scorer, store
 
 
+PRESET = BenchmarkPreset(id="comp", version=1)
+
+
 def make_spec(**overrides) -> CompetitionSpec:
     fields = dict(
-        id="comp1", name="comp1", start_block=0, commit_end_block=10, scoring_end_block=20,
-        emission_distribution=[1.0], top_n=1,
+        id="comp1", name="comp1", start_block=0, preset={"id": "comp", "version": 1},
         benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5)],
     )
     fields.update(overrides)
@@ -23,11 +24,11 @@ def make_spec(**overrides) -> CompetitionSpec:
 def make_submission(**overrides) -> MinerSubmission:
     fields = dict(
         competition_id="comp1",
+        version=1,
         runs=[BenchmarkRun(b="mmlu", r="r100")],
         repository="user/repo",
         file="model.gguf",
         file_sha256="a" * 64,
-        max_memory=1000,
         huggingface_revision="b" * 40,
     )
     fields.update(overrides)
@@ -47,16 +48,10 @@ def make_status(**overrides) -> RunStatus:
         benchmarks=["mmlu"],
         item_status={"mmlu": "completed"},
         measured_memory_bytes=900 * 1024,
+        benchmark_preset=("comp", 1),
     )
     fields.update(overrides)
     return RunStatus(**fields)
-
-
-def make_db():
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(store._SCHEMA)
-    return conn
 
 
 class StubCoordinator:
@@ -82,7 +77,7 @@ class StubCoordinator:
 # ---------------------------------------------------------------------------
 
 def test_verify_run_accepts_matching_run():
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status())
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(), PRESET)
     assert result.ok is True
     assert result.score == 0.8
     assert result.reason == ""
@@ -91,7 +86,7 @@ def test_verify_run_accepts_matching_run():
 def test_verify_run_rejects_repo_mismatch():
     """The headline attack: benchmark one repo, commit another."""
     status = make_status(repo="attacker/strong-model")
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert result.score == 0.0
     assert "repo mismatch" in result.reason
@@ -103,13 +98,13 @@ def test_verify_run_rejects_repo_mismatch():
 def test_verify_run_repo_comparison_is_case_insensitive():
     """HF repo ids are case-insensitive; a case difference is not an attack."""
     status = make_status(repo="User/Repo")
-    assert scorer.verify_run(make_submission(), "mmlu", "r100", status).ok is True
+    assert scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET).ok is True
 
 
 def test_verify_run_rejects_revision_mismatch():
     """Same repo, different commit — the miner benchmarked another version."""
     status = make_status(revision="c" * 40)
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "revision mismatch" in result.reason
 
@@ -118,7 +113,7 @@ def test_verify_run_rejects_when_committed_file_not_in_run():
     """Same repo and revision, but the run loaded a different .gguf — the
     second form of the substitution attack, within one repo."""
     status = make_status(model_files=["other-model.gguf"], file_hashes={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "not among run's model files" in result.reason
     assert "other-model.gguf" in result.reason
@@ -126,7 +121,7 @@ def test_verify_run_rejects_when_committed_file_not_in_run():
 
 def test_verify_run_rejects_sha256_mismatch():
     status = make_status(file_hashes={"model.gguf": ("sha256", "f" * 64)})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "file hash mismatch" in result.reason
 
@@ -134,11 +129,11 @@ def test_verify_run_rejects_sha256_mismatch():
 def test_verify_run_skips_hash_check_for_non_sha256_algorithms():
     """HF serves a true content sha256 only for LFS files; `xet` and
     `git_blob` values are not comparable to the miner's file_sha256. Repo +
-    revision + path already pin the content and precheck rehashes the real
-    file, so a non-sha256 algorithm must skip the check, not fail the run."""
+    revision + path already pin the content (and a king's copy rehashes the
+    real file), so a non-sha256 algorithm must skip the check, not fail the run."""
     for algorithm in ("xet", "git_blob"):
         status = make_status(file_hashes={"model.gguf": (algorithm, "not-a-sha256")})
-        result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+        result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
         assert result.ok is True, f"{algorithm} should skip the hash check"
 
 
@@ -146,7 +141,7 @@ def test_verify_run_skips_hash_check_for_non_sha256_algorithms():
 def test_verify_run_rejects_when_benchmark_not_covered_by_run():
     """A valid run for the wrong benchmark cannot be reused for this one."""
     status = make_status(benchmarks=["gsm8k"], item_status={"gsm8k": "completed"})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "does not cover benchmark" in result.reason
 
@@ -158,59 +153,55 @@ def test_verify_run_rejects_failed_benchmark_item_in_suite():
         benchmarks=["mmlu", "gsm8k"],
         item_status={"mmlu": "failed", "gsm8k": "completed"},
     )
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "did not complete in run" in result.reason
 
 
-def test_verify_run_accepts_pinned_fluid_epoch():
-    status = make_status(fluid_epoch_id="epoch-000001-r7")
-    assert scorer.verify_run(make_submission(), "mmlu", "r100", status, "epoch-000001-r7").ok is True
+@pytest.mark.parametrize("preset, shown", [
+    (("other", 1), "other@1"),
+    (("comp", 2), "comp@2"),
+    (("comp", None), "comp@None"),
+    (None, "no preset"),
+])
+def test_verify_run_rejects_a_run_not_ordered_with_the_competitions_preset_version(preset, shown):
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(benchmark_preset=preset), PRESET)
+    assert result.ok is False and result.score == 0.0
+    assert f"run used {shown}, not the competition's preset comp@1" in result.reason
 
 
-def test_verify_run_rejects_other_or_missing_fluid_epoch():
-    for epoch in ["epoch-000001-r5", None]:
-        status = make_status(fluid_epoch_id=epoch)
-        result = scorer.verify_run(make_submission(), "mmlu", "r100", status, "epoch-000001-r7")
-        assert result.ok is False and result.score == 0.0, epoch
-        assert "competition requires epoch-000001-r7" in result.reason
-
-
-def test_verify_candidate_runs_applies_spec_fluid_epoch():
-    spec = make_spec(benchmarks=[BenchmarkTask(name="mmlu", min_score=0.5, fluid_epoch_id="epoch-000001-r7")])
-    old = StubCoordinator({"r100": make_status(fluid_epoch_id="epoch-000001-r5")})
-    [result] = scorer.verify_candidate_runs(make_submission(), spec, old)
-    assert result.ok is False
+def test_verify_run_rejects_a_fluid_practice_run():
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", make_status(fluid_practice=True), PRESET)
+    assert result.ok is False and "practice" in result.reason
 
 
 def test_verify_run_rejects_failed_run():
     status = make_status(status=RunStatusCode.FAILED, failure_reason="out of memory")
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "out of memory" in result.reason
 
 
 def test_verify_run_rejects_still_running_run():
-    """Hard cutoff — scoring has started, so a run still in flight is out of
-    time. Miners have the whole commit window to finish."""
+    """Runs must be complete when the submission is evaluated."""
     status = make_status(status=RunStatusCode.RUNNING, scores={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
-    assert "not complete at scoring time" in result.reason
+    assert "not complete" in result.reason
 
 
 def test_verify_run_rejects_run_without_model_identity():
     """A coordinator response with no model_source cannot be bound to
     anything, so it must not be trusted by default."""
     status = make_status(repo=None)
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "no model identity" in result.reason
 
 
 def test_verify_run_rejects_completed_run_missing_the_score():
     status = make_status(scores={})
-    result = scorer.verify_run(make_submission(), "mmlu", "r100", status)
+    result = scorer.verify_run(make_submission(), "mmlu", "r100", status, PRESET)
     assert result.ok is False
     assert "no score" in result.reason
 
@@ -270,202 +261,95 @@ def test_verify_candidate_runs_ignores_runs_for_benchmarks_not_in_spec():
     assert "r999" not in coordinator.polled
 
 
-def test_verify_candidate_runs_fails_every_run_when_repo_not_public(monkeypatch):
-    monkeypatch.setattr(scorer, "check_repo_public", lambda repo: False)
-    coordinator = StubCoordinator({"r100": make_status()})
-
-    results = scorer.verify_candidate_runs(make_submission(), make_spec(), coordinator)
-    assert [r.ok for r in results] == [False]
-    assert "not public" in results[0].reason
-    assert coordinator.polled == []
+def test_verify_candidate_runs_marks_an_unreachable_coordinator_transient():
+    [result] = scorer.verify_candidate_runs(make_submission(), make_spec(), StubCoordinator({}))
+    assert result.transient and not result.ok
 
 
+@pytest.mark.parametrize("code, transient", [(404, False), (400, False), (403, True), (502, True)])
+def test_an_unknown_run_id_rejects_but_our_key_or_an_outage_retries(code, transient):
+    import requests
 
-# ---------------------------------------------------------------------------
-# verify_all_candidates — persistence + aggregate
-# ---------------------------------------------------------------------------
-
-def test_verify_all_candidates_returns_scores_and_persists_rows():
-    conn = make_db()
-    submissions = {"hk1": make_submission()}
-    coordinator = StubCoordinator({"r100": make_status()})
-
-    verified = scorer.verify_all_candidates(conn, "comp1", submissions, make_spec(), coordinator)
-    assert verified["hk1"].scores == {"mmlu": 0.8}
-    # A benchmark run carries its suite-level figure, so a competition with no
-    # KL check still has a memory number to enforce a cap against.
-    assert verified["hk1"].measured_memory_kb == 900
-
-    rows = store.benchmark_results_for_hotkey(conn, "comp1", "hk1")
-    assert len(rows) == 1
-    assert rows[0]["status"] == "completed"
-    assert rows[0]["score"] == 0.8
-    assert rows[0]["coordinator_run_id"] == "r100"
-
-
-def test_verify_all_candidates_records_rejection_reason_and_actual_repo():
-    """A rejected row must say why, and carry the repo the run really used —
-    the dashboard reads these rows to explain a zero."""
-    conn = make_db()
-    submissions = {"hk1": make_submission()}
-    coordinator = StubCoordinator({"r100": make_status(repo="someone/else")})
-
-    verified = scorer.verify_all_candidates(conn, "comp1", submissions, make_spec(), coordinator)
-    assert verified["hk1"].scores == {"mmlu": 0.0}
-    # A rejected run's memory describes some other model, so it is not carried.
-    assert verified["hk1"].measured_memory_kb == 0
-
-    row = store.benchmark_results_for_hotkey(conn, "comp1", "hk1")[0]
-    assert row["status"] == "failed"
-    assert row["score"] == 0.0
-    assert "repo mismatch" in row["last_message"]
-    assert row["repository"] == "someone/else"
-
+    class Coordinator:
+        def poll(self, run_id):
+            response = requests.Response()
+            response.status_code = code
+            raise requests.HTTPError(f"{code}", response=response)
+    [result] = scorer.verify_candidate_runs(make_submission(), make_spec(), Coordinator())
+    assert result.transient is transient and not result.ok
 
 
 # ---------------------------------------------------------------------------
-# finalize_candidate
+# evaluate_submission — gates
 # ---------------------------------------------------------------------------
 
-def _insert_standby(conn, hotkey="hk1"):
-    store.insert_revealed_candidate(
-        conn, "comp1", hotkey, rank=0,
-        submission_json=make_submission().model_dump_json(),
-        reveal_block=5, status="standby",
-    )
-    conn.commit()
+def evaluate(spec=None, kl=None, **status_overrides) -> scorer.Evaluation:
+    """mmlu run r100 plus KL run r1351 (x0.8646), the KL run reporting 900 KB."""
+    coordinator = StubCoordinator({
+        "r100": make_status(**status_overrides),
+        "r1351": make_kl_status(**{"measured_memory_bytes": 900 * 1024, **(kl or {})}),
+    })
+    submission = make_submission(runs=[BenchmarkRun(b="mmlu", r="r100"), BenchmarkRun(b="kl", r="r1351")])
+    return scorer.evaluate_submission(submission, spec or make_spec(**KL_SPEC_FIELDS), coordinator)
 
 
-def verification(scores, memory_kb=900) -> scorer.CandidateVerification:
-    return scorer.CandidateVerification(scores=scores, measured_memory_kb=memory_kb)
+def test_evaluate_scores_a_passing_submission():
+    ev = evaluate()
+    assert (ev.ok, ev.measured_memory_kb, ev.final_score) == (True, 900, -900.0)
+    ceiling = evaluate(make_spec(competition_type="gpu_memory_ceiling", max_gpu_memory_kb=1000, **KL_SPEC_FIELDS))
+    assert ceiling.ok and ceiling.final_score == pytest.approx(0.8 * 0.8646, abs=1e-4)
 
 
-def test_finalize_scores_candidate_that_passes_floors():
-    conn = make_db()
-    _insert_standby(conn)
-
-    scored = scorer.finalize_candidate(
-        conn, "comp1", "hk1", make_spec(), verification({"mmlu": 0.8}),
-    )
-    assert scored is True
-    assert store.get_candidate(conn, "comp1", "hk1")["status"] == "done"
-    results = store.scoring_results_for_competition(conn, "comp1")
-    assert len(results) == 1 and results[0]["hotkey"] == "hk1"
+def test_memory_is_the_kl_runs_figure_never_a_benchmark_runs():
+    """Benchmark runs load at their own context (ruler_32k's KV cache dwarfs
+    ifeval's); only the KL run measures every candidate the same way."""
+    spec = make_spec(competition_type="gpu_memory_ceiling", max_gpu_memory_kb=1000, **KL_SPEC_FIELDS)
+    ev = evaluate(spec, measured_memory_bytes=50_000 * 1024)  # benchmark run far over the cap
+    assert ev.ok and ev.measured_memory_kb == 900
+    ev = evaluate(spec, measured_memory_bytes=1 * 1024, kl={"measured_memory_bytes": 5_000 * 1024})
+    assert not ev.ok and "over memory cap: 5000KB" in ev.reason  # a light benchmark run cannot pull it under
 
 
-def test_finalize_fails_candidate_below_floor():
-    """A candidate whose runs all scored 0.0 (every one rejected) reaches
-    here and is rejected by the floors, exactly like a genuinely weak model."""
-    conn = make_db()
-    _insert_standby(conn)
-
-    scored = scorer.finalize_candidate(
-        conn, "comp1", "hk1", make_spec(), verification({"mmlu": 0.0}),
-    )
-    assert scored is False
-    candidate = store.get_candidate(conn, "comp1", "hk1")
-    assert candidate["status"] == "failed"
-    assert "failed floors" in candidate["failure_reason"]
-    assert store.scoring_results_for_competition(conn, "comp1") == []
+@pytest.mark.parametrize("spec_overrides,status_overrides,kl_overrides,reason", [
+    ({}, {"repo": "someone/else"}, {}, "repo mismatch"),
+    ({}, {"status": RunStatusCode.RUNNING, "scores": {}}, {}, "not complete"),
+    ({}, {"scores": {"mmlu": 0.4}}, {}, "below benchmark floors"),
+    ({}, {}, {"measured_memory_bytes": None}, "no measured GPU memory"),
+    ({"competition_type": "gpu_memory_ceiling", "max_gpu_memory_kb": 800}, {}, {}, "over memory cap"),
+])
+def test_evaluate_rejects(spec_overrides, status_overrides, kl_overrides, reason):
+    ev = evaluate(make_spec(**KL_SPEC_FIELDS, **spec_overrides), kl=kl_overrides, **status_overrides)
+    assert not ev.ok and not ev.retry and reason in ev.reason
 
 
-def test_finalize_fails_candidate_over_memory_cap():
-    conn = make_db()
-    _insert_standby(conn)
-    spec = make_spec(competition_type="gpu_memory_ceiling", max_gpu_memory_kb=1000)
-
-    scored = scorer.finalize_candidate(
-        conn, "comp1", "hk1", spec, verification({"mmlu": 0.8}, memory_kb=5000),
-    )
-    assert scored is False
-    candidate = store.get_candidate(conn, "comp1", "hk1")
-    assert candidate["status"] == "failed"
-    assert "exceeded memory cap" in candidate["failure_reason"]
+def test_a_stored_spec_without_kl_rejects_instead_of_scoring_on_benchmark_memory():
+    """creation_errors now requires kl_corpus_id, but older stored specs still load."""
+    ev = evaluate(make_spec())
+    assert not ev.ok and "no verified KL run reported" in ev.reason
 
 
-def test_finalize_benchmark_floor_ranks_by_measured_memory():
-    """BENCHMARK_FLOOR scores the memory the coordinator measured. Miners no
-    longer self-report one, so there is nothing to rank on but the measurement."""
-    conn = make_db()
-    _insert_standby(conn)
-
-    scorer.finalize_candidate(
-        conn, "comp1", "hk1", make_spec(), verification({"mmlu": 0.8}),
-    )
-    result = store.scoring_results_for_competition(conn, "comp1")[0]
-    assert result["final_score"] == -900.0
-    assert result["measured_memory_kb"] == 900
+def test_memory_gated_kl_gate():
+    spec = make_spec(min_kl_score=0.9, **KL_SPEC_FIELDS)
+    submission = make_submission(runs=[BenchmarkRun(b="mmlu", r="r100"), BenchmarkRun(b="kl", r="r1351")])
+    coordinator = StubCoordinator({"r100": make_status(), "r1351": make_kl_status()})  # kl_norm 0.8646
+    ev = scorer.evaluate_submission(submission, spec, coordinator)
+    assert not ev.ok and "KL score 0.8646 below 0.9" in ev.reason
+    ev = scorer.evaluate_submission(submission, spec.model_copy(update={"min_kl_score": 0.8}), coordinator)
+    assert ev.ok and ev.measured_memory_kb == 1_700_000_000 // 1024  # the KL run's figure
 
 
-def test_finalize_refuses_to_pay_a_zero_scoring_candidate():
-    """Emission shares go by rank position, so a candidate scoring 0 — most
-    often one whose KL run could not be verified — must not occupy a payable
-    slot. In a thin field it would otherwise draw a share."""
-    conn = make_db()
-    _insert_standby(conn)
-    spec = make_spec(competition_type="gpu_memory_ceiling", max_gpu_memory_kb=10_000,
-                     **KL_SPEC_FIELDS)
-
-    scored = scorer.finalize_candidate(
-        conn, "comp1", "hk1", spec, verification({"mmlu": 0.8, "kl": 0.0}),
-    )
-    assert scored is False
-    candidate = store.get_candidate(conn, "comp1", "hk1")
-    assert candidate["status"] == "failed"
-    assert "nothing payable" in candidate["failure_reason"]
-    assert store.scoring_results_for_competition(conn, "comp1") == []
+def test_evaluate_asks_for_a_retry_when_the_coordinator_is_down():
+    ev = scorer.evaluate_submission(make_submission(), make_spec(), StubCoordinator({}))
+    assert ev.retry and not ev.ok
 
 
-def test_finalize_still_pays_benchmark_floor_at_zero_benchmarks():
-    """BENCHMARK_FLOOR scores negated memory, so its score is never 0 and the
-    zero guard must not touch it — the floors already rejected weak models."""
-    conn = make_db()
-    _insert_standby(conn)
-
-    assert scorer.finalize_candidate(
-        conn, "comp1", "hk1", make_spec(), verification({"mmlu": 0.8}),
-    ) is True
-    assert store.scoring_results_for_competition(conn, "comp1")[0]["final_score"] == -900.0
-
-
-def test_finalize_fails_candidate_whose_memory_is_unknown():
-    """Scoring 0 KB would pass every cap and, under BENCHMARK_FLOOR, win
-    outright. A candidate with no measurement is failed instead."""
-    conn = make_db()
-    _insert_standby(conn)
-
-    scored = scorer.finalize_candidate(
-        conn, "comp1", "hk1", make_spec(), verification({"mmlu": 0.8}, memory_kb=0),
-    )
-    assert scored is False
-    candidate = store.get_candidate(conn, "comp1", "hk1")
-    assert candidate["status"] == "failed"
-    assert "GPU memory" in candidate["failure_reason"]
-    assert store.scoring_results_for_competition(conn, "comp1") == []
-
-
-# ---------------------------------------------------------------------------
-# dedup_winner
-# ---------------------------------------------------------------------------
-
-def test_dedup_winner_no_collision_when_hash_unseen():
-    assert scorer.dedup_winner({}, "hk1", "a" * 64, 100) is None
-
-
-def test_dedup_winner_later_reveal_block_loses():
-    seen = {"a" * 64: ("hkA", 100)}
-    assert scorer.dedup_winner(seen, "hkB", "a" * 64, 105) == ("hkA", 100)
-
-
-def test_dedup_winner_earlier_reveal_block_wins():
-    seen = {"a" * 64: ("hkA", 105)}
-    assert scorer.dedup_winner(seen, "hkB", "a" * 64, 100) is None
-
-
-def test_dedup_winner_tie_break_by_hotkey():
-    seen = {"a" * 64: ("hkB", 100)}
-    assert scorer.dedup_winner(seen, "hkA", "a" * 64, 100) is None
-    assert scorer.dedup_winner(seen, "hkC", "a" * 64, 100) == ("hkB", 100)
+def test_record_runs_keeps_the_rejection_reason_and_the_repo_the_run_really_used(tmp_path):
+    conn = store.init_db(tmp_path / "v.db")
+    sid = store.insert_submission(conn, make_submission(), "hk1", submitted_block=0)
+    ev = evaluate(repo="someone/else")
+    scorer.record_runs(conn, sid, make_submission(), ev.runs)
+    [row] = [r for r in store.benchmark_results_for_submission(conn, sid) if r["benchmark_name"] == "mmlu"]
+    assert (row["status"], row["repository"]) == ("failed", "someone/else") and "repo mismatch" in row["message"]
 
 
 # ── KL comparison run verification ────────────────────────────────────────────
@@ -502,6 +386,7 @@ def test_kl_run_verifies_and_returns_the_multiplier():
     result = verify_kl()
     assert result.ok and result.benchmark == "kl"
     assert result.score == pytest.approx(0.8646, abs=1e-4)
+    assert result.kl_p99 == 0.1455
 
 
 def test_kl_rejects_a_verifier_protocol_run():
@@ -520,19 +405,6 @@ def test_kl_rejects_an_invalid_candidate():
 def test_kl_rejects_a_gguf_reference_with_no_base_to_pin():
     comparison = dict(make_kl_status().comparison, reference="gguf")
     assert not verify_kl(comparison=comparison).ok
-
-
-def test_kl_fails_closed_when_the_spec_pins_no_base():
-    """CompetitionSpec refuses this combination now, but a row stored before
-    that rule existed must not score a free multiplier — model_construct stands
-    in for such a row, which bypasses validation exactly as loading one does."""
-    unpinned = CompetitionSpec.model_construct(
-        **{**make_spec(**KL_SPEC_FIELDS).model_dump(), "model_repo": None}
-    )
-    result = scorer.verify_kl_run(make_submission(), unpinned, "r1351", make_kl_status())
-    assert result.ok is False
-    assert result.score == 0.0
-    assert "pins no model_repo" in result.reason
 
 
 def test_kl_rejects_a_run_against_the_wrong_base():
@@ -580,7 +452,7 @@ def test_kl_rejects_a_run_that_is_not_finished():
     assert not verify_kl(status=RunStatusCode.FAILED, failure_reason="pod died").ok
 
 
-def test_every_kl_rejection_scores_zero_and_never_bans():
+def test_every_kl_rejection_scores_zero_with_a_reason():
     for overrides in (
         {"comparison": None}, {"base_repo": "x/y"}, {"repo": "x/y"},
         {"dataset": {"kind": "upload", "dataset_id": "d"}}, {"status": RunStatusCode.RUNNING},
@@ -591,28 +463,17 @@ def test_every_kl_rejection_scores_zero_and_never_bans():
 
 def test_kl_run_is_skipped_when_the_competition_configures_no_corpus():
     results = scorer.verify_candidate_runs(
-        make_submission(), make_spec(), _StubCoordinator(),
+        make_submission(), make_spec(), StubCoordinator({"r100": make_status()}),
     )
     assert [r.benchmark for r in results] == ["mmlu"]
 
 
 def test_missing_kl_run_id_is_reported_when_a_corpus_is_configured():
     results = scorer.verify_candidate_runs(
-        make_submission(), make_spec(**KL_SPEC_FIELDS), _StubCoordinator(),
+        make_submission(), make_spec(**KL_SPEC_FIELDS), StubCoordinator({"r100": make_status()}),
     )
     kl = [r for r in results if r.benchmark == "kl"]
     assert len(kl) == 1 and not kl[0].ok and kl[0].score == 0.0
-
-
-class _StubCoordinator:
-    def list_benchmarks(self):
-        return {"mmlu"}
-
-    def submit(self, *a, **k):
-        raise NotImplementedError
-
-    def poll(self, run_id):
-        return RunStatus(run_id=run_id, status=RunStatusCode.COMPLETED, scores={"mmlu": 0.8})
 
 
 # ── Live coordinator payload ──────────────────────────────────────────────────
@@ -678,16 +539,23 @@ def test_verifies_a_real_comparison_run_end_to_end():
 
 def test_parses_the_vram_block_a_comparison_reports():
     """Synthetic, not a capture: the fixture run predates benchmark server
-    4.59.0. Shape per src/vram.js — the candidate's role is the committed model,
-    and `estimated` is theory from the quote, never a measurement."""
+    4.59.0. Shape copied from a production llama_cpp_log run (tpn-011 seed,
+    run 33776a37) — the candidate's role is the committed model, and
+    `estimated` is theory from the quote, never a measurement. The scored
+    figure is weights + KV cache; the runner's compute buffer is left out."""
     data = _live_status()
     data["comparison"]["models"]["candidate"]["vram"] = {
-        "estimated": {"total_bytes": 999_999_999},
+        "estimated": {"total_bytes": 999_999_999, "weights_bytes": 888_888_888,
+                      "kv_cache_bytes": 77_777_777},
         "measured": {
-            "phase": "after_load", "runtime": "llama_cpp",
-            "method": "torch_mem_get_info_delta", "scope": "all_visible_gpus",
-            "gpu_count": 1, "total_bytes": 1_700_000_000,
-            "per_gpu_bytes": [1_700_000_000],
+            "basis": "weights_kv_max_compute", "phase": "after_load",
+            "scope": "all_visible_gpus", "method": "llama_cpp_log",
+            "runtime": "llama_cpp", "gpu_count": 1, "vocab_size": 262144,
+            "total_bytes": 5_563_073_167, "per_gpu_bytes": [5_563_073_167],
+            "ubatch_tokens": 2048, "weights_bytes": 2_996_075_233,
+            "context_tokens": 2048, "kv_cache_bytes": 159_383_552,
+            "buffer_sum_bytes": 5_563_073_167, "compute_buffer_bytes": 2_407_614_382,
+            "compute_buffer_max_bytes": 2_407_614_382,
         },
     }
     data["comparison"]["models"]["base"]["vram"] = {
@@ -698,4 +566,11 @@ def test_parses_the_vram_block_a_comparison_reports():
         },
     }
     identity = _extract_model_identity(data)
-    assert identity["measured_memory_bytes"] == 1_700_000_000
+    assert identity["measured_memory_bytes"] == 2_996_075_233 + 159_383_552
+
+    # The older whole-GPU delta has no breakdown, so it cannot be scored.
+    data["comparison"]["models"]["candidate"]["vram"]["measured"] = {
+        "phase": "after_load", "runtime": "llama_cpp",
+        "method": "torch_mem_get_info_delta", "total_bytes": 1_700_000_000,
+    }
+    assert _extract_model_identity(data)["measured_memory_bytes"] is None

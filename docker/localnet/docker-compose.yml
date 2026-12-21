@@ -1,6 +1,6 @@
 services:
   subtensor-localnet:
-    image: ghcr.io/raofoundation/subtensor-localnet:sha-0a95fac7a090e580176414692586b00f3ae83831
+    image: ghcr.io/raofoundation/subtensor-localnet:sha-e536e6bf4bfa58f1ec4506dff0147e1f9b1c1900
     container_name: subtensor-localnet
     ports:
       - "9944:9944"
@@ -10,7 +10,7 @@ services:
     # "False" = non-fast-runtime: 12s blocks
     command: ["True"]
     # environment:
-    #   - RUST_LOG=info,pallet_commitments=debug,pallet_drand=debug
+    #   - RUST_LOG=info,runtime=debug
     restart: unless-stopped
     sysctls:
       - net.ipv6.conf.all.disable_ipv6=1

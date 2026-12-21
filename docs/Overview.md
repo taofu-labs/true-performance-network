@@ -2,147 +2,112 @@
 
 ## What you compete on
 
-TPN rewards miners for producing **quantized GGUF versions of a base model** that are small and still accurate. Each competition defines a base model (`model_repo`), a set of benchmarks with minimum scores, and one of two ranking modes:
+TPN rewards **quantized GGUF versions of a base model** that are small and still accurate. Each competition is a continuous **king of the hill**: the best model so far holds the hill and takes the competition's whole emission share until someone beats it by enough.
 
-| `competition_type` | Pass/fail gate | Ranked by |
+A competition fixes a base model (`model_repo`), a set of benchmarks with minimum scores, a benchmark preset, a KL corpus, and one of two types:
+
+| `competition_type` | Gates (pass/fail) | The hill is taken on |
 |---|---|---|
-| `benchmark_floor` (default) | Every benchmark ≥ its `min_score` | **Lowest measured GPU memory** wins |
-| `gpu_memory_ceiling` | Measured GPU memory ≤ `max_gpu_memory_kb` | **Highest minimum benchmark score** (your weakest benchmark), times the KL fidelity multiplier |
+| `memory_gated` (default) | Every benchmark ≥ its `min_score`; KL score ≥ `min_kl_score` if set | **Lower measured GPU memory** |
+| `gpu_memory_ceiling` | Measured GPU memory ≤ `max_gpu_memory_kb` | **Higher score**: your weakest benchmark × the KL multiplier |
 
-In `gpu_memory_ceiling`, a model is only as good as its weakest benchmark — a strong result on one cannot buy rank for a weak result on another.
+In `gpu_memory_ceiling` a model is only as good as its weakest benchmark: a strong result on one cannot make up for a weak one on another.
 
-**Memory is measured by the benchmark service**, not by you and not by the validator: it is the GPU memory your model took to load during its runs, reported on every coordinator result. You no longer report a memory figure at all.
+**Memory** is measured by the benchmark service in your KL run: the GPU **weights + KV cache** llama.cpp reports when it loads your model. The runner's compute buffer and tensors kept in host RAM do not count. The KV cache is set by the runner (context length, f16), so it is the same for every model of the base's architecture: only your weights move the figure.
 
-Competitions are served by the leader validator (`GET /v1/competitions`); `tpn competitions` lists them.
+`tpn competitions` lists the competitions (the leader serves them at `GET /v1/competitions`).
 
-## Competition timeline
+## Lifetime of a competition
 
-Every competition moves through block-based phases:
+- A competition is **live** from `start_block` until `end_block` (exclusive). No `end_block` means open-ended; an admin closes it by setting one.
+- Competitions have **versions**. A new version (same `id`, `version + 1`) can change the rules and starts with an **empty hill**; the previous version closes where the new one starts. Only one version is live at a time, and you submit to that one.
+- A version usually starts with a **seed king** (`seed_king`): the team's own model, verified like any submission when the version is created and made public right after. It is the model to beat. Its share goes to `seed_king.hotkey`, or burns if that is unset or not registered.
+- An admin can **pause** a version: submissions are still accepted and queued, but none is evaluated until it resumes. The king keeps its share meanwhile.
+
+## Taking the hill
+
+A submission that passes every gate dethrones the king only if it improves on it by at least the **required improvement**:
 
 ```
-start_block ──OPEN──▶ commit_end_block ──REVEALING──▶ +reveal_grace_blocks ──SCORING──▶ scoring_end_block ──DISTRIBUTING──▶ +distribution_blocks ──COMPLETE
+required = max(min_improvement, last_leap × (1 − blocks_since_king_submitted / improvement_decay_blocks))
 ```
 
-- **OPEN** — upload, benchmark, commit.
-- **REVEALING** — chain decrypts the timelocked commitments; validators wait out the grace period.
-- **SCORING** — the leader verifies every committed run, then ranks and scores submissions from what those runs report.
-- **DISTRIBUTING** — validators set weights from the final ranking; emissions flow to winners.
-- **COMPLETE** — the competition no longer receives emissions.
+- `last_leap` is how much the current king improved on its predecessor. A king without one (the seed, or the first king) only has to be beaten by `min_improvement`.
+- The bar decays linearly over `improvement_decay_blocks` (default 21,600 blocks, 72 h) down to `min_improvement` (default 1%).
+- Improvement is relative: `(new − king) / king` on score for `gpu_memory_ceiling`, `(king − new) / king` on memory for `memory_gated`.
+- The bar is measured at **your submission's block**, not when the leader evaluates it. A tie never dethrones.
+
+Example: the king beat its predecessor by 20%. Submitted right away you need +20%; 36 h later +10%; after 72 h +1%.
 
 ## Miner flow
 
-1. **Register** your hotkey on the subnet (`tpn register`).
-2. **Upload** your `.gguf` to a **private** HuggingFace repo (`tpn upload`). One repo per submission, exactly one `.gguf` in it. The CLI records repo, filename, **immutable commit SHA** (revision) and the file's **sha256**.
-3. **Benchmark** the model yourself on the benchmark service (`tpn benchmark`, paid by you). The repo stays private: store a HuggingFace token that can read it on the service's Tokens page and pass the stored token's id with `--hf-token-id`. Every run must be **completed** before the scoring phase starts — a run still in progress then scores 0.0.
-4. **Commit** (`tpn commit`): writes a TimeLocked (TLE-encrypted) payload to chain:
+Commands are in [Miner Operations](Miner.md).
+
+1. **Register** your hotkey (`tpn register`).
+2. **Upload** your `.gguf` to a private HuggingFace repo (`tpn upload`). The CLI records repo, filename, the **commit SHA** (revision) and the file's **sha256**.
+3. **Benchmark** it on the benchmark service (`tpn benchmark`, paid by you): every benchmark plus the `kl` run. **Wait until every run has completed.**
+4. **Submit** (`tpn submit`) while the version is live. The CLI signs this payload with your hotkey and posts it to the leader:
    ```json
-   {"spec":3,"competition_id":"…","repository":"user/repo","file":"model.gguf",
-    "file_sha256":"…","huggingface_revision":"<sha>",
-    "runs":[{"b":"mmlu","r":"r1234"}, …]}
+   {"competition_id":"…","version":1,"repository":"user/repo","file":"model.gguf",
+    "file_sha256":"…","huggingface_revision":"<sha>","runs":[{"b":"ifeval","r":"r1234"},{"b":"kl","r":"r1235"}]}
    ```
-   Nobody can read it until the chain auto-decrypts it around `commit_end_block`, so submissions cannot be copied.
+   For a private repo add a **read** token (`--hf-token`). The leader uses it to check the file and, if you win, to copy it; it is deleted once your submission is decided and never shown by the API.
+5. **Monitor** with `tpn status`, or `GET /v1/submissions/{id}` and `GET /v1/state/competitions/{id}` on the leader.
 
-   A payload committed under spec 2 (which also carried a `max_memory` field) is still accepted, so a commit made just before a validator upgrade is not lost. Spec 1 predates run ids and is rejected.
-5. **Publish** the HF repo (`tpn publish`) after `commit_end_block` and before the scoring phase starts, and **leave it public**. Publishing earlier lets someone copy your file and commit it before the window closes. The leader checks the repo is public when it scores, and a repo that is not scores 0.0 on every run.
-6. **Monitor** with `tpn status`, or the leader's `GET /v1/state/competitions/{id}` (per-candidate status and failure reasons).
+Limits: one pending submission per hotkey; 5 signed submission attempts per hotkey per minute; a file (sha256) can be submitted once per version, earliest wins, unless that submission was rejected.
 
-## Validator side: leader and followers
+## What happens to a submission
 
-- One **leader** validator does the real work: reads chain, verifies runs against the benchmark coordinator, ranks, scores, and publishes results via its API. It downloads no models and runs no inference — every number it scores on comes from a coordinator run.
-- **Followers** download nothing. They poll the leader's final results, compute the same emission weights locally and set weights on chain. When no competition is distributing, every validator copies stake-weighted consensus weights from chain.
+The leader evaluates pending submissions **one at a time, in submission order**, each against the king at that moment:
 
-## Scoring pipeline (leader)
+1. **Verify runs.** The leader reads each run id from the benchmark coordinator. Every run must:
+   - have status `completed`;
+   - have measured your repo (case-insensitive), your exact **revision** and your **file**, with a matching sha256 where HF exposes one.
 
-Scoring is one stage. The leader verifies every committed run, reads the scores
-and the measured memory out of them, ranks, scores and finalizes — all in one
-pass, with no model download and no local inference.
+   A benchmark run must also cover that benchmark with a score, be ordered with the competition's **preset id and version**, and not be a Fluid practice run.
 
-### Stage 1 — reveal, verify, rank, score
+   The `kl` run must be a complete `fidelity-v1` comparison with a `transformers` reference, against `model_repo`, on the competition's platform corpus, and report a P99 KL and the weights/KV memory breakdown.
 
-1. **Scan reveals** from chain `RevealedCommitments`. A reveal is accepted only if it landed within `commit_end_block ± reveal_grace_blocks`, parses as a valid payload, and matches the competition id. Unregistered hotkeys are dropped.
-2. **Dedup**: if several hotkeys reveal the same `file_sha256`, the **earliest reveal block** wins; the others fail as duplicates. Copying someone's file gains nothing.
-3. **Verify runs**: for each competition benchmark, the leader fetches your run id from the benchmark coordinator and accepts it only if:
-   - status is `completed`
-   - repo matches yours (case-insensitive)
-   - it used exactly your committed **revision**
-   - your committed **file** is among the run's loaded model files
-   - where HF exposes an LFS sha256, it matches your `file_sha256`
-   - the run covers that benchmark, the benchmark completed, and it has a score
+   Any unverified run → **rejected**, with the reason.
+2. **Gates**: benchmark floors, the memory cap (`gpu_memory_ceiling`), the KL gate (`memory_gated` with `min_kl_score`), and a score above 0 (`gpu_memory_ceiling`).
+3. **Compare with the king** using the rule above → `evaluated` (the king holds; the reason states the improvement needed) or crowned.
+4. **Copy.** A new king's file is copied into the TPN HuggingFace org as a private repo `{id}-v{version}-w{n}` (e.g. `tpn-011-v1-w1`) (the version's n-th miner king), with a model card. If the file can no longer be read (repo deleted, token revoked, hash differs) the submission is rejected instead; so it is if the copy fails 3 times for another reason. The copy is made public `king_private_blocks` (default 7,200, ~24 h) after crowning, dethroned or not.
 
-   Any failure → **that benchmark scores 0.0**. Not fatal by itself, but it will almost certainly fail the floors. A missing run id also scores 0.0.
-4. **Verify the KL run** when the competition sets a `kl_corpus_id` — see *The KL check* below.
-5. **Read the measured memory**: the largest GPU figure any *verified* run reported. The KL run is the authoritative source (it loads your model against the competition's base); benchmark runs carry a suite-level figure too, so a competition without a KL check still gets a number. A rejected run's figure is ignored — it describes some other model.
-6. **Rank** candidates by final score from the verified scores and the measured memory.
-7. **Score**, in rank order, until `top_n` candidates are through. A candidate is scored when:
-   - every verified benchmark score is ≥ its `min_score`
-   - a verified run actually reported a memory figure (no figure → not scored; a missing number must never read as "fits")
-   - for `gpu_memory_ceiling`: measured memory is ≤ `max_gpu_memory_kb`
-
-   A candidate that fails any of these is marked `failed` and the next-ranked one takes its slot (backfill).
-
-   Then:
-   - `benchmark_floor`: `final_score = −measured_memory_kb` (less memory ranks higher)
-   - `gpu_memory_ceiling`: `final_score = min(verified benchmark scores) × kl_norm`
-
-### Stage 3 — finalize and set weights
-
-Scored candidates are sorted by `final_score` (descending). Rank *i* receives `emission_distribution[i]` of the competition's pool; ranks past `top_n` get 0.
-
-**Weights only start at `scoring_end_block`**, even if all `top_n` candidates were scored earlier. Finalized results are recorded as soon as scoring completes, but validators only push them on chain once the competition enters the DISTRIBUTING phase, and keep doing so until `scoring_end_block + distribution_blocks`.
-
-While a competition is distributing, each validator:
-- sums every distributing competition's shares, scaled by its `emission_weight`
-- drops winners no longer registered (their share is not redistributed)
-- burns any unallocated weight to uid 0
+If the coordinator or HuggingFace is unreachable the queue waits; nobody is rejected for an outage. A submission made while a version was live is still decided after it closes, but no longer earns.
 
 ## The KL check
 
-A competition with a `kl_corpus_id` requires one extra run: a **comparison** of your
-model against the competition's base model (`model_repo`), measuring how far your
-quantization moved the output distribution. Run it with `tpn benchmark` like any
-other, and commit its run id under the name `kl`.
-
-The validator accepts the run only if it measured *your* committed artifact against
-*this* competition's base on *this* competition's private platform corpus. It then
-prices the divergence:
+Every competition requires one **comparison** run, submitted under the name `kl`: your model against the base (`model_repo`) on the competition's private platform corpus. `tpn benchmark` orders it with the others.
 
 ```
 kl_norm = exp(−KL_p99)
 ```
 
-P99 on the `control_to_candidate` pairing, in nats. The control is the base model
-converted to F16 on the same pod and run through the same engine, so engine noise
-cancels and only quantization damage is left. Measured anchors: a Q4_K_M reaches
-0.146 nats at P99 → ×0.865; a Q2_K around 1.30 → ×0.27.
+KL is the P99 in nats on the `control_to_candidate` pairing. The control is the base converted to F16 and run through the same engine on the same pod, so engine noise cancels and only quantization damage remains. Measured anchors: Q4_K_M ≈ 0.146 → ×0.865; Q2_K ≈ 1.30 → ×0.27.
 
-That multiplier scales your benchmark composite, so fidelity and accuracy both
-count. **A missing, failed or unverifiable KL run gives `kl_norm = 0.0`**, which
-zeroes the final score — an unverifiable run must never read as perfect fidelity.
-A candidate scoring 0 is not scored at all, so it cannot occupy a payable rank
-even when the field is thin. Nothing about a failed KL check bans a hotkey.
+- `gpu_memory_ceiling`: `kl_norm` multiplies your weakest benchmark score.
+- `memory_gated`: `kl_norm` must reach `min_kl_score` when set.
 
-`benchmark_floor` competitions ignore the multiplier: that mode ranks on negated
-memory, which a (0,1] factor would *improve*.
+## Weights
 
-## Ways to lose (in pipeline order)
+Every validator pays each live competition's `emission_weight` to its current king and burns the rest to uid 0. That includes the share of a seed king without a payout hotkey, an empty hill, or a king whose hotkey deregistered. With no live competition everything burns. Validators fall back to stake-weighted consensus weights from chain only when a weight round fails (e.g. a follower cannot reach the leader).
+
+The **leader** evaluates submissions; **followers** read the live kings from it (`GET /v1/follower/kings`) and set the same weights. No validator runs inference; the leader downloads a model only to copy a new king.
+
+## Ways to lose
 
 | Failure | Consequence |
 |---|---|
-| Reveal outside grace window / malformed payload / wrong competition id | Not considered |
-| Same sha256 as an earlier reveal | Dedup loss |
-| Run not completed, or benchmarked a different repo/revision/file | That benchmark = 0.0 |
-| Committed sha256 contradicts the hash the coordinator reports | That run = 0.0 |
-| Repo not public at scoring time | Every run = 0.0 |
-| KL run missing, failed, or measured against the wrong base or corpus | `kl_norm = 0.0` → **not scored**, no emission |
-| No verified run reported a memory figure | Not scored (backfilled) |
-| Below a benchmark floor / above the memory cap | Not scored (backfilled) |
-| Ranked below `top_n` | 0 weight |
+| Unsigned or unregistered hotkey, version not live, missing run, file unreadable, rate limit | Refused at submit |
+| Pending submission for your hotkey, or the same file already submitted | Refused at submit |
+| Run not completed, or it measured another repo/revision/file, preset or base/corpus | Rejected |
+| Below a floor, over the memory cap, KL below the gate | Rejected |
+| Not enough improvement over the king | Evaluated, the king holds |
+| File unreadable when the leader copies it | Rejected |
 
 ## Practical tips
 
-- Commit exactly the revision and file you benchmarked; don't push to the repo after benchmarking.
-- Make sure every run has completed before the scoring phase starts, including the KL run.
-- Keep the repo private while you benchmark (`--hf-token-id`), and publish it after `commit_end_block` but before the scoring phase starts.
-- You no longer report a memory figure — it is measured during your runs. Memory is **GPU memory at full offload**, so it is not comparable to a CPU-side RAM number you may have measured before.
-- If the competition requires a KL check, commit its run id. Without it your final score is 0, and the payload is sealed at commit so it cannot be added later.
-- Emissions only start flowing at `scoring_end_block`, not when your candidate is scored.
+- Submit exactly the revision and file you benchmarked; a new upload needs new runs.
+- Wait for every run, the KL run included, to complete before submitting.
+- Give the leader a **read-only** token, never a write token.
+- Memory is GPU memory at full offload; don't compare it with a CPU-side RAM figure.

@@ -5,22 +5,16 @@ Usage:
     from competition.benchmark_client import make_coordinator
 
     coordinator = make_coordinator()
-    available  = coordinator.list_benchmarks()          # set[str]
-    run_id     = coordinator.submit(repo, revision, benchmark, model_files, quantization)
-    status     = coordinator.poll(run_id)               # RunStatus
-    scores     = status.scores                          # Dict[str, float] when completed
+    status = coordinator.poll(run_id)   # RunStatus; miners create runs via billing_client
 
 Select backend via env:
-    BENCHMARK_BACKEND=mock   (default) — deterministic fake runs, no network
+    BENCHMARK_BACKEND=mock   (default) — serves the runs in MOCK_RUNS_FILE, no network
     BENCHMARK_BACKEND=http   — real HTTP calls to COORDINATOR_BASE_URL
 """
 import json
 import os
-import time
-import uuid
-import hashlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Protocol, runtime_checkable
+from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 import requests
 import tenacity
@@ -109,8 +103,8 @@ class RunStatus:
     estimated_seconds_remaining: Optional[float] = None
 
     # Model identity of the run, from the coordinator's `model_source`. Used to
-    # verify that a miner-submitted run actually benchmarked the model they
-    # committed on chain — without these a run id proves nothing.
+    # verify that a miner-supplied run actually benchmarked the model they
+    # submitted — without these a run id proves nothing.
     repo: Optional[str] = None
     revision: Optional[str] = None
     model_files: List[str] = field(default_factory=list)
@@ -122,8 +116,11 @@ class RunStatus:
     # run can be `partially_completed` with some children failed.
     benchmarks: List[str] = field(default_factory=list)
     item_status: Dict[str, str] = field(default_factory=dict)
-    # Fluid epoch the run was scored on, from the coordinator's verified result.
-    fluid_epoch_id: Optional[str] = None
+    # The named preset the run was ordered with, as (id, version), from the
+    # coordinator's top-level `benchmark_preset`. None for a custom run, and for
+    # comparison runs, which are never ordered from a preset.
+    benchmark_preset: Optional[Tuple[str, Optional[int]]] = None
+    fluid_practice: bool = False
 
     # Comparison (KL) runs only; None for benchmark runs.
     comparison: Optional[dict] = None
@@ -132,10 +129,10 @@ class RunStatus:
     # the DTO's `models` block, which carries runtime descriptors and no repo id.
     base_repo: Optional[str] = None
 
-    # GPU bytes the run's model took to load, from the coordinator's
-    # `vram.measured`. This replaces the validator's own RAM measurement, so it
-    # is the figure a competition's memory cap is enforced against. None when no
-    # runtime reported a usable block.
+    # GPU bytes of the KL run's candidate weights + KV cache, from the
+    # coordinator's `comparison.models.candidate.vram.measured`. The figure a
+    # competition's memory cap is enforced against. None on benchmark runs, and
+    # when the candidate reported no weights/KV breakdown.
     measured_memory_bytes: Optional[int] = None
 
     # Repo visibility as the coordinator saw it. A winning model has to be
@@ -151,21 +148,6 @@ class RunStatus:
 
 @runtime_checkable
 class Coordinator(Protocol):
-    def list_benchmarks(self) -> set:
-        """Return set of supported benchmark names."""
-        ...
-
-    def submit(
-        self,
-        repo: str,
-        revision: str,
-        benchmark: str,
-        model_files: Optional[List[str]] = None,
-        quantization: Optional[str] = None,
-    ) -> str:
-        """Submit a benchmark run. Returns run_id."""
-        ...
-
     def poll(self, run_id: str) -> RunStatus:
         """Return current run status."""
         ...
@@ -175,128 +157,54 @@ class Coordinator(Protocol):
 # Mock implementation (default)
 # ---------------------------------------------------------------------------
 
-# Public benchmarks from API spec
-_PUBLIC_BENCHMARKS = {"mmlu", "gsm8k", "hellaswag", "truthfulqa", "arc_challenge"}
-
-# Completed after this many poll calls (simulates ~2 min benchmark)
-_MOCK_POLLS_TO_COMPLETE = 3
-
-
 class MockCoordinator:
     """
-    Deterministic fake coordinator. No network. Scores derived from run_id hash.
-
-    Miners own the run ids in the live flow — the validator only ever polls
-    them — so a mock that knows only its own `submit()` ids reports every real
-    miner run as unknown. `MOCK_RUNS_FILE` closes that gap for local/dev runs:
-    a JSON file of run ids to serve, letting a dev drive the whole pipeline
-    with a mocked coordinator and everything else real.
+    Offline coordinator for local runs. Miners own their run ids and the
+    validator only polls, so it serves exactly the runs in MOCK_RUNS_FILE:
 
         {"r1001": {"repo": "user/repo", "revision": "<sha>",
                    "file": "model.gguf", "file_sha256": "<64 hex>",
-                   "benchmark": "mmlu", "score": 0.82}}
+                   "benchmark": "mmlu", "score": 0.82,
+                   "measured_memory_bytes": 512000000}}
 
-    An id absent from the file still polls as FAILED, so verification is never
-    weakened — an unknown run is exactly what a bogus id should look like.
+    Optional per run: "status": "running" (never completes), and "comparison",
+    "base_repo", "dataset" passed through as a comparison (KL) run reports them.
+    Any other id polls as FAILED, so verification is never weakened.
     """
 
     def __init__(self):
-        # run_id -> poll count
-        self._polls: Dict[str, int] = {}
-        # run_id -> benchmark name
-        self._benchmarks: Dict[str, str] = {}
-        # run_id -> explicit score (seeded runs); None = derive from hash
-        self._scores: Dict[str, Optional[float]] = {}
-        # run_id -> model identity the run was submitted against
-        self._identity: Dict[str, dict] = {}
-        self._load_seeded_runs()
-
-    def _load_seeded_runs(self) -> None:
-        """Pre-register miner-supplied run ids from MOCK_RUNS_FILE, if set."""
+        self._runs: Dict[str, dict] = {}
         path = os.getenv("MOCK_RUNS_FILE", "")
         if not path:
             return
         try:
             with open(path) as f:
-                seeded = json.load(f)
+                self._runs = json.load(f)
         except Exception as e:
             logger.warning(f"[mock] could not read MOCK_RUNS_FILE={path}: {e}")
             return
-
-        for run_id, spec in seeded.items():
-            benchmark = spec.get("benchmark", "mmlu")
-            file = spec.get("file", "")
-            file_sha256 = spec.get("file_sha256", "")
-            # Completed on the first poll: these represent runs a miner
-            # finished before committing, which is the real-world case.
-            self._polls[run_id] = _MOCK_POLLS_TO_COMPLETE
-            self._benchmarks[run_id] = benchmark
-            self._scores[run_id] = spec.get("score")
-            self._identity[run_id] = dict(
-                repo=spec.get("repo", ""),
-                revision=spec.get("revision", ""),
-                model_files=[file] if file else [],
-                file_hashes={file: ("sha256", file_sha256)} if file and file_sha256 else {},
-                benchmarks=[benchmark],
-                item_status={benchmark: spec.get("item_status", "completed")},
-            )
-        logger.info(f"[mock] seeded {len(seeded)} run id(s) from {path}")
-
-    def list_benchmarks(self) -> set:
-        return set(_PUBLIC_BENCHMARKS)
-
-    def submit(
-        self,
-        repo: str,
-        revision: str,
-        benchmark: str,
-        model_files: Optional[List[str]] = None,
-        quantization: Optional[str] = None,
-    ) -> str:
-        # Deterministic run_id: same repo+rev+benchmark always returns same id
-        seed = f"{repo}:{revision}:{benchmark}"
-        run_id = str(uuid.UUID(hashlib.md5(seed.encode()).hexdigest()))
-        self._polls[run_id] = 0
-        self._benchmarks[run_id] = benchmark
-        # Mirror the real coordinator's file hashing so verification can be
-        # exercised end to end offline: sha256 of the path stands in for the
-        # sha256 of the file's bytes.
-        files = list(model_files or [])
-        self._identity[run_id] = dict(
-            repo=repo,
-            revision=revision,
-            model_files=files,
-            file_hashes={f: ("sha256", hashlib.sha256(f.encode()).hexdigest()) for f in files},
-            benchmarks=[benchmark],
-            item_status={benchmark: "completed"},
-        )
-        logger.debug(f"[mock] submitted {benchmark} for {repo}@{revision[:8]} -> {run_id}")
-        return run_id
+        logger.info(f"[mock] seeded {len(self._runs)} run id(s) from {path}")
 
     def poll(self, run_id: str) -> RunStatus:
-        if run_id not in self._polls:
+        spec = self._runs.get(run_id)
+        if spec is None:
             return RunStatus(run_id=run_id, status=RunStatusCode.FAILED, failure_reason="unknown run_id")
-
-        self._polls[run_id] += 1
-        count = self._polls[run_id]
-        identity = self._identity.get(run_id, {})
-
-        if count < _MOCK_POLLS_TO_COMPLETE:
-            logger.debug(f"[mock] {run_id[:8]} poll {count}/{_MOCK_POLLS_TO_COMPLETE} -> running")
-            return RunStatus(run_id=run_id, status=RunStatusCode.RUNNING, **identity)
-
-        benchmark = self._benchmarks[run_id]
-        score = self._scores.get(run_id)
-        if score is None:
-            # Deterministic score in [0.55, 0.85] from run_id hash
-            h = int(hashlib.sha256(run_id.encode()).hexdigest(), 16)
-            score = 0.55 + (h % 10000) / 10000 * 0.30
-        logger.debug(f"[mock] {run_id[:8]} completed {benchmark}={score:.4f}")
+        benchmark, file, sha = spec.get("benchmark", "mmlu"), spec.get("file", ""), spec.get("file_sha256", "")
+        running = spec.get("status") == "running"
         return RunStatus(
             run_id=run_id,
-            status=RunStatusCode.COMPLETED,
-            scores={benchmark: round(score, 4)},
-            **identity,
+            status=RunStatusCode.RUNNING if running else RunStatusCode.COMPLETED,
+            scores={} if running or spec.get("score") is None else {benchmark: spec["score"]},
+            repo=spec.get("repo", ""),
+            revision=spec.get("revision", ""),
+            model_files=[file] if file else [],
+            file_hashes={file: ("sha256", sha)} if file and sha else {},
+            benchmarks=[benchmark],
+            item_status={benchmark: spec.get("item_status", "completed")},
+            measured_memory_bytes=spec.get("measured_memory_bytes"),
+            comparison=spec.get("comparison"),
+            base_repo=spec.get("base_repo"),
+            dataset=spec.get("dataset"),
         )
 
 
@@ -316,40 +224,15 @@ class HttpCoordinator:
         })
         self._timeout = timeout
 
-    def list_benchmarks(self) -> set:
-        resp = self._session.get(f"{self._base}/benchmarks", timeout=self._timeout)
+    def model_card(self, run_ids: List[str], overrides: dict) -> str:
+        resp = self._session.post(
+            f"{self._base}/admin/model-cards",
+            json={"run_ids": run_ids, "overrides": overrides, "publish": True},
+            headers={"Accept": "application/json"},
+            timeout=max(self._timeout, 60),
+        )
         resp.raise_for_status()
-        data = resp.json()
-        return {b["benchmark"] for b in data.get("benchmarks", [])}
-
-    @coordinator_retry
-    def submit(
-        self,
-        repo: str,
-        revision: str,
-        benchmark: str,
-        model_files: Optional[List[str]] = None,
-        quantization: Optional[str] = None,
-    ) -> str:
-        body: dict = {
-            "huggingface_repo": repo,
-            "huggingface_revision": revision,
-            "benchmark": benchmark,
-            "model_format": "gguf",
-        }
-        if model_files:
-            body["model_files"] = model_files
-        if quantization:
-            body["quantization"] = quantization
-
-        resp = self._session.post(f"{self._base}/benchmark", json=body, timeout=self._timeout)
-        resp.raise_for_status()
-        data = resp.json()
-
-        run_id = data["run_id"]
-
-        logger.debug(f"[http] submitted {benchmark} for {repo}@{revision[:8]} -> {run_id}")
-        return run_id
+        return resp.json()["markdown"]
 
     @coordinator_retry
     def poll(self, run_id: str) -> RunStatus:
@@ -370,15 +253,15 @@ class HttpCoordinator:
         )
 
         if raw_status in ("completed", "cache_hit"):
-            scores = _extract_scores(data.get("result"), benchmark) or _extract_scores(data.get("result_summary"), benchmark)
-            scores = scores or _extract_item_scores(data)
+            scores = _extract_item_scores(data) or _extract_scores(data.get("result"), benchmark)
+            scores = scores or _extract_scores(data.get("result_summary"), benchmark)
             return RunStatus(run_id=run_id, status=RunStatusCode.COMPLETED, scores=scores, **progress_fields)
 
         # A suite run where some children succeeded and others failed. The run
         # is terminal, so it is reported COMPLETED with only the scores that
         # exist — per-benchmark verification decides what each child is worth.
         if raw_status == "partially_completed":
-            scores = _extract_scores(data.get("result"), benchmark) or _extract_item_scores(data)
+            scores = _extract_item_scores(data) or _extract_scores(data.get("result"), benchmark)
             return RunStatus(run_id=run_id, status=RunStatusCode.COMPLETED, scores=scores, **progress_fields)
 
         if raw_status in ("failed", "cancelled", "cleanup_failed"):
@@ -403,10 +286,10 @@ def _extract_model_identity(data: dict) -> dict:
 
     `model_source.model` carries the repo, the resolved immutable revision and
     every benchmark-affecting file with its content hash. This is what binds a
-    miner-supplied run id to the model they actually committed on chain.
+    miner-supplied run id to the model they actually submitted.
 
     A comparison run pins a pair instead, so it has no `model` slot: the
-    identity reported is the candidate's, the side the submission commits.
+    identity reported is the candidate's, the side the submission names.
     """
     model_source = data.get("model_source") or {}
     model = model_source.get("model") or (model_source.get("candidate") or {}).get("model") or {}
@@ -432,8 +315,7 @@ def _extract_model_identity(data: dict) -> dict:
     }
 
     benchmarks = data.get("benchmarks") or ([data["benchmark"]] if data.get("benchmark") else [])
-    # ponytail: single-benchmark runs only; a suite nests this under result.benchmarks[], so it reads None and fails a pinned epoch.
-    fluid_epoch = (data.get("result") or {}).get("fluid_epoch") or {}
+    quote = data.get("quote") or {}
 
     return dict(
         repo=model.get("repo"),
@@ -443,7 +325,8 @@ def _extract_model_identity(data: dict) -> dict:
         file_hashes=file_hashes,
         benchmarks=list(benchmarks),
         item_status=item_status,
-        fluid_epoch_id=fluid_epoch.get("epoch_id"),
+        benchmark_preset=_benchmark_preset(data),
+        fluid_practice=(quote.get("fluid_epoch") or {}).get("ranking_eligible") is False,
         comparison=data.get("comparison"),
         dataset=model_source.get("dataset"),
         base_repo=((model_source.get("base") or {}).get("model") or {}).get("repo"),
@@ -453,25 +336,42 @@ def _extract_model_identity(data: dict) -> dict:
     )
 
 
+def _benchmark_preset(data: dict) -> Optional[Tuple[str, Optional[int]]]:
+    """
+    The run's preset as (id, version), from the coordinator's top-level
+    `benchmark_preset` ({id, version, name} or null). The name is a label that
+    can change between versions, so it is not kept.
+    """
+    stamp = data.get("benchmark_preset")
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("id"), str):
+        return None
+    version = stamp.get("version")
+    return stamp["id"], version if isinstance(version, int) and not isinstance(version, bool) else None
+
+
 def _measured_memory_bytes(data: dict) -> Optional[int]:
     """
-    GPU bytes the run's model took to load, from the coordinator's `vram.measured`.
+    GPU bytes the KL run's candidate holds for the model itself: weights + KV
+    cache, from the coordinator's `comparison.models.candidate.vram.measured`
+    (`weights_bytes` + `kv_cache_bytes`, read off llama.cpp's buffer log).
 
-    A comparison reports one block per role, and the candidate is the side the
-    submission commits; a benchmark reports one suite-level block, because a
-    single model load serves every child benchmark. `estimated` is theory from
-    the quote and is deliberately ignored — only a real measurement may decide a
-    memory cap.
+    The compute buffer in `total_bytes` is left out on purpose: it is set by the
+    runner (ubatch x vocab logits, ~2.4 GB on a 262k vocab), not by the
+    quantization, so it would only shift every candidate's figure by the same
+    runner-dependent amount. A measurement without the breakdown (the older
+    `torch_mem_get_info_delta` method) has no weights figure and is unscoreable.
+
+    Only the candidate's block counts: the base's is another model, and the
+    run-level `result`/`result_summary` blocks are not tied to a role, so no
+    fallback. Benchmark runs are ignored on purpose, since each loads at its own
+    context and the cap must be checked against one. `estimated` is theory from
+    the quote — only a real measurement may decide a memory cap.
     """
     candidate = ((data.get("comparison") or {}).get("models") or {}).get("candidate") or {}
-    for block in (
-        candidate.get("vram"),
-        (data.get("result_summary") or {}).get("vram"),
-        (data.get("result") or {}).get("vram"),
-    ):
-        total = ((block or {}).get("measured") or {}).get("total_bytes")
-        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
-            return total
+    measured = (candidate.get("vram") or {}).get("measured") or {}
+    weights, kv = measured.get("weights_bytes"), measured.get("kv_cache_bytes")
+    if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (weights, kv)):
+        return weights + kv
     return None
 
 
@@ -533,6 +433,54 @@ def _extract_scores(result: Optional[dict], benchmark: Optional[str]) -> Dict[st
 
 
 # ---------------------------------------------------------------------------
+# Model card
+# ---------------------------------------------------------------------------
+
+def king_description(
+    competition: str, version: int, filename: str, measured_memory_kb: int,
+    kl_p99: Optional[float] = None, kl_score: Optional[float] = None,
+) -> str:
+    lines = [
+        f"King of the TPN competition **{competition}** (version {version}), "
+        "generated by True Performance Network.\n",
+        f"- File: `{filename}`",
+        f"- Measured GPU memory: {measured_memory_kb:,} KB",
+    ]
+    if kl_p99 is not None:
+        lines.append(
+            f"- Scored KL: {kl_p99:.4g} nats at P99, F16 control vs candidate on the competition's "
+            f"private corpus (KL score {kl_score:.4f}). The Fidelity section's mean KL is a different measurement."
+        )
+    return "\n".join(lines)
+
+
+def king_card_overrides(dest: str, description: str, base_model: Optional[str]) -> dict:
+    return {
+        "name": dest.split("/")[-1],
+        "repo": dest,
+        "description": description,
+        "tags": ["gguf", "tao-performance-network"],
+        **({"base_model": base_model} if base_model else {}),
+    }
+
+
+def model_card(competition: str, version: int, description: str, scores: Dict[str, float]) -> str:
+    """README for a king's copy when the coordinator cannot make one."""
+    rows = "\n".join(f"| {name} | {score:.4f} |" for name, score in sorted(scores.items()))
+    return f"""---
+tags: [gguf, tao-performance-network]
+---
+# {competition} v{version} king
+
+{description}
+
+| Benchmark | Score |
+|---|---|
+{rows}
+"""
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -553,91 +501,3 @@ def make_coordinator() -> Coordinator:
 
     logger.info("Coordinator: mock (set BENCHMARK_BACKEND=http for real runs)")
     return MockCoordinator()
-
-
-# ---------------------------------------------------------------------------
-# Self-check
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    c = MockCoordinator()
-
-    benchmarks = c.list_benchmarks()
-    assert "mmlu" in benchmarks, f"mmlu missing: {benchmarks}"
-    assert "hellaswag" in benchmarks
-
-    run_id = c.submit("user/model", "abc123def456" + "0" * 28, "mmlu")
-    assert run_id, "no run_id"
-
-    # Same inputs -> same run_id (deterministic)
-    run_id2 = c.submit("user/model", "abc123def456" + "0" * 28, "mmlu")
-    assert run_id == run_id2, "non-deterministic run_id"
-
-    # Poll until completed
-    for i in range(_MOCK_POLLS_TO_COMPLETE + 1):
-        status = c.poll(run_id)
-        if status.status == RunStatusCode.COMPLETED:
-            break
-    assert status.status == RunStatusCode.COMPLETED, f"never completed: {status}"
-    assert "mmlu" in status.scores, f"no scores: {status}"
-    assert 0.55 <= status.scores["mmlu"] <= 0.85, f"score out of range: {status.scores}"
-
-    # Unknown run_id -> FAILED
-    bad = c.poll("00000000-0000-0000-0000-000000000000")
-    assert bad.status == RunStatusCode.FAILED
-
-    # _extract_scores: result_summary shape must map `score` to the polled
-    # benchmark name, not scoop up token/sample counts as extra "scores".
-    summary_scores = _extract_scores(
-        {"score": 0.42, "metrics": None, "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150, "samples": 20},
-        "gsm8k",
-    )
-    assert summary_scores == {"gsm8k": 0.42}, f"result_summary extraction wrong: {summary_scores}"
-
-    # _extract_scores: lm_eval nested result still takes priority over any
-    # result_summary-shaped keys.
-    nested_scores = _extract_scores({"results": {"mmlu": {"acc,none": 0.71}}}, "mmlu")
-    assert nested_scores == {"mmlu": 0.71}, f"nested extraction wrong: {nested_scores}"
-
-    # HttpCoordinator.poll: cache_hit and cancelled/cleanup_failed terminal
-    # statuses must not be treated as still-running.
-    class _FakeResp:
-        def __init__(self, payload):
-            self._payload = payload
-        def raise_for_status(self):
-            pass
-        def json(self):
-            return self._payload
-
-    http = HttpCoordinator(base_url="http://example.invalid", api_key="k")
-    http._session.get = lambda *a, **k: _FakeResp({"status": "cache_hit", "result": {"gsm8k": 0.9}})
-    cache_hit_status = http.poll("run-cache-hit")
-    assert cache_hit_status.status == RunStatusCode.COMPLETED, f"cache_hit not treated as completed: {cache_hit_status}"
-    assert cache_hit_status.scores == {"gsm8k": 0.9}, f"cache_hit scores wrong: {cache_hit_status.scores}"
-
-    for terminal_status in ("cancelled", "cleanup_failed"):
-        http._session.get = lambda *a, _s=terminal_status, **k: _FakeResp({"status": _s})
-        terminal = http.poll("run-terminal")
-        assert terminal.status == RunStatusCode.FAILED, f"{terminal_status} not treated as failed: {terminal}"
-
-    # _measured_memory_bytes: a comparison's candidate role wins over any
-    # suite-level block, `estimated` is never read as a measurement, and a
-    # missing or non-positive total reads as unknown rather than zero.
-    assert _measured_memory_bytes({
-        "comparison": {"models": {
-            "candidate": {"vram": {"measured": {"total_bytes": 1_700_000_000}}},
-            "base": {"vram": {"measured": {"total_bytes": 9_000_000_000}}},
-        }},
-        "result_summary": {"vram": {"measured": {"total_bytes": 5_000_000_000}}},
-    }) == 1_700_000_000
-    assert _measured_memory_bytes(
-        {"result_summary": {"vram": {"measured": {"total_bytes": 5_000_000_000}}}}
-    ) == 5_000_000_000
-    assert _measured_memory_bytes({"result": {"vram": {"measured": {"total_bytes": 42}}}}) == 42
-    assert _measured_memory_bytes({"result_summary": {"vram": {"estimated": {"total_bytes": 7}}}}) is None
-    assert _measured_memory_bytes({"result_summary": {"vram": None}}) is None
-    assert _measured_memory_bytes({"result": {"vram": {"measured": {"total_bytes": 0}}}}) is None
-    assert _measured_memory_bytes({"result": {"vram": {"measured": {"total_bytes": True}}}}) is None
-    assert _measured_memory_bytes({}) is None
-
-    print(f"OK — mmlu score={status.scores['mmlu']:.4f}, run_id={run_id}")

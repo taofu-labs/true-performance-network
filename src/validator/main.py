@@ -14,7 +14,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--clean",
         action="store_true",
-        help="Wipe persistent validator storage (bans, scored competitions, scoring history) before starting.",
+        help="Wipe the validator database (competitions, submissions, kings) before starting.",
     )
     return parser.parse_args()
 

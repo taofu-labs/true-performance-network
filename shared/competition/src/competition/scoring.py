@@ -1,7 +1,7 @@
 import math
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 from common.models.competition import KL_RUN_NAME, BenchmarkTask, CompetitionSpec, CompetitionType
-from common.models.submission import MinerSubmission
 
 
 def kl_norm(kl: float) -> float:
@@ -36,22 +36,12 @@ def final_score(
     spec: CompetitionSpec,
 ) -> float:
     """
-    Score a submission per the competition's type. Higher is always better
-    (rank descending), so benchmark_floor scores are negated memory.
+    Score a submission per the competition's type. Higher is always better.
 
-    - BENCHMARK_FLOOR: rank by lowest measured memory (benchmarks are pass/fail floors).
-    - GPU_MEMORY_CEILING: rank by highest minimum benchmark score, discounted by
-      the KL fidelity multiplier (measured memory is a pass/fail cap).
-
-    `measured_memory_kb` is the GPU figure the coordinator reports for the run,
-    never a miner claim.
-
-    The KL multiplier rides in `scores` under the reserved KL_RUN_NAME key;
-    benchmark_min only iterates spec.benchmarks, so it is never read as one.
-
-    ponytail: BENCHMARK_FLOOR ignores it — that branch ranks on negated memory,
-    which a (0,1] factor would *improve*. Charge it as effective memory
-    (`-measured_memory_kb / kl_norm`) if KL should count there too.
+    - GPU_MEMORY_CEILING: weakest benchmark x the KL multiplier, which rides in
+      `scores` under KL_RUN_NAME (benchmark_min never reads it as a benchmark).
+    - MEMORY_GATED: negated measured memory. KL is a gate there (min_kl_score),
+      not a multiplier.
     """
     if spec.competition_type == CompetitionType.GPU_MEMORY_CEILING:
         return benchmark_min(scores, spec.benchmarks) * scores.get(KL_RUN_NAME, 1.0)
@@ -74,118 +64,80 @@ def passes_memory_cap(measured_memory_kb: int, spec: CompetitionSpec) -> bool:
     return measured_memory_kb <= spec.max_gpu_memory_kb
 
 
-def sort_by_verified_scores(
-    submissions: Dict[str, MinerSubmission],
-    verified_scores: Dict[str, Dict[str, float]],
+# ── King of the hill ──────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Standing:
+    """One verified, gate-passing submission. Gates guarantee final_score > 0
+    (ceiling) and measured_memory_kb > 0, so improvement() never divides by 0."""
+    final_score: float
+    measured_memory_kb: int
+    submitted_block: int
+
+
+def improvement(new: Standing, old: Standing, spec: CompetitionSpec) -> float:
+    """Relative improvement of `new` over `old`; positive when `new` is better
+    (less memory for MEMORY_GATED, a higher score for GPU_MEMORY_CEILING)."""
+    if spec.competition_type == CompetitionType.MEMORY_GATED:
+        return (old.measured_memory_kb - new.measured_memory_kb) / old.measured_memory_kb
+    return (new.final_score - old.final_score) / old.final_score
+
+
+def required_improvement(
+    king: Standing,
+    previous_king: Optional[Standing],
+    block_now: int,
     spec: CompetitionSpec,
-    measured_memory_kb: Optional[Dict[str, int]] = None,
-) -> List[Tuple[str, MinerSubmission]]:
+) -> float:
     """
-    Sort {hotkey: submission} descending by final score computed from the
-    miner's *verified* benchmark scores (lowest memory first for
-    benchmark_floor, highest minimum benchmark score for gpu_memory_ceiling). Ties
-    broken by that same minimum.
-
-    `verified_scores` maps hotkey -> {benchmark_name: score}; a benchmark whose
-    run failed verification is present with 0.0.
-
-    `measured_memory_kb` maps hotkey -> the GPU figure from that candidate's
-    verified runs. A hotkey without one ranks as 0, which for BENCHMARK_FLOOR
-    is the *best* possible rank — so that branch must only be given hotkeys
-    whose memory is known.
-
-    Returns a list of (hotkey, submission) tuples.
+    max(min_improvement, lead * (1 - (block_now - king.submitted_block) / decay_blocks)),
+    where lead is the king's improvement over its predecessor. A king without
+    one (the seed or the first king) only has to be beaten by the floor.
     """
-    measured = measured_memory_kb or {}
-    return sorted(
-        submissions.items(),
-        key=lambda item: (
-            final_score(verified_scores.get(item[0], {}), measured.get(item[0], 0), spec),
-            benchmark_min(verified_scores.get(item[0], {}), spec.benchmarks),
-        ),
-        reverse=True,
-    )
+    if previous_king is None:
+        return spec.min_improvement
+    lead = improvement(king, previous_king, spec)
+    elapsed = max(0, block_now - king.submitted_block)
+    decay = max(0.0, 1.0 - elapsed / spec.improvement_decay_blocks)
+    return max(spec.min_improvement, lead * decay)
 
 
-def compute_emission_weights(
-    ranked_results: list,
-    distribution: List[float],
-) -> Dict[str, float]:
-    """
-    Map hotkeys to emission weights based on rank.
-    ranked_results must be sorted by final_score descending.
-    """
-    weights: Dict[str, float] = {}
-    for idx, result in enumerate(ranked_results):
-        weights[result.hotkey] = distribution[idx] if idx < len(distribution) else 0.0
-    return weights
+def dethrones(
+    challenger: Standing,
+    king: Optional[Standing],
+    previous_king: Optional[Standing],
+    spec: CompetitionSpec,
+) -> bool:
+    """Measured at the challenger's submitted_block, so evaluation latency never
+    changes the outcome. An empty hill crowns anyone; a tie never dethrones."""
+    if king is None:
+        return True
+    gain = improvement(challenger, king, spec)
+    return gain > 0 and gain >= required_improvement(king, previous_king, challenger.submitted_block, spec)
 
 
 def aggregate_competition_weights(
-    distributing: List[Tuple[CompetitionSpec, Dict[str, float]]],
+    kings: List[Tuple[float, Optional[str]]],
     registered_hotkeys: set,
 ) -> Dict[str, float]:
     """
-    Sum per-hotkey weight across every currently-distributing competition,
-    scaled by each competition's emission_weight share of the total pool.
+    Sum each live competition's emission_weight onto its king's hotkey.
 
-    distributing: (spec, hotkey_shares) pairs — hotkey_shares is the output
-      of compute_emission_weights for that competition (fractions of that
-      competition's own pool, summing to <= 1.0).
-    registered_hotkeys: metagraph hotkeys. Winners not in this set are
-      dropped — their share is not redistributed to anyone else.
+    kings: (emission_weight, king_hotkey) per live competition. A None or
+      unregistered king gets nothing and its share is not redistributed: the
+      caller burns whatever is left.
 
-    Returns hotkey -> weight in [0, 1], summed across competitions (a hotkey
-    winning in multiple competitions gets the sum). If the summed total
-    exceeds 1.0, every value is scaled down by 1/total. Never scales up.
+    A hotkey king of several competitions gets the sum. If the live shares
+    total over 1.0, every value is scaled down by 1/total, burned shares counted,
+    so one hill's king never gains from another hill being empty. Never scales up.
     """
     totals: Dict[str, float] = {}
-    for spec, hotkey_shares in distributing:
-        for hotkey, share in hotkey_shares.items():
-            if share <= 0 or hotkey not in registered_hotkeys:
-                continue
-            totals[hotkey] = totals.get(hotkey, 0.0) + spec.emission_weight * share
+    for share, hotkey in kings:
+        if hotkey in registered_hotkeys:
+            totals[hotkey] = totals.get(hotkey, 0.0) + share
 
-    grand_total = sum(totals.values())
+    grand_total = sum(share for share, _ in kings)
     if grand_total > 1.0:
         totals = {hk: w / grand_total for hk, w in totals.items()}
     return totals
 
-
-if __name__ == "__main__":
-    # ponytail: one runnable check over the multiplier and how it lands in
-    # final_score. KL anchors are measured P99 on control_to_candidate.
-    from common.models.competition import BenchmarkTask
-
-    assert kl_norm(0.0) == 1.0
-    assert kl_norm(-1.0) == 0.0
-    assert kl_norm(float("nan")) == 0.0
-    assert kl_norm(float("inf")) == 0.0
-    assert 0.98 < kl_norm(0.011) < 1.0              # Q8_0
-    assert 0.86 < kl_norm(0.14554) < 0.87           # Q4_K_M, measured
-    assert 0.25 < kl_norm(1.30) < 0.30              # Q2_K
-    ladder = [0.0, 0.011, 0.14554, 0.59, 1.30]
-    assert all(kl_norm(a) > kl_norm(b) for a, b in zip(ladder, ladder[1:]))
-
-    tasks = [BenchmarkTask(name="mmlu", min_score=0.0), BenchmarkTask(name="gsm8k", min_score=0.0)]
-    ceiling = CompetitionSpec(
-        id="c", name="c", start_block=0, commit_end_block=1, scoring_end_block=2,
-        top_n=1, emission_distribution=[1.0], benchmarks=tasks,
-        competition_type=CompetitionType.GPU_MEMORY_CEILING, max_gpu_memory_kb=1000,
-    )
-    floor = ceiling.model_copy(update={"competition_type": CompetitionType.BENCHMARK_FLOOR})
-
-    scores = {"mmlu": 0.9, "gsm8k": 0.6, KL_RUN_NAME: 0.5}
-    assert benchmark_min(scores, tasks) == 0.6
-    assert abs(final_score(scores, 500, ceiling) - 0.30) < 1e-9
-    assert final_score({"mmlu": 0.9, "gsm8k": 0.6}, 500, ceiling) == 0.6
-    assert final_score({"mmlu": 0.9, "gsm8k": 0.6, KL_RUN_NAME: 0.0}, 500, ceiling) == 0.0
-    assert final_score(scores, 500, floor) == -500.0
-    assert passes_floors(scores, tasks) == (True, [])
-
-    # The cap is enforced against the coordinator's measured figure only.
-    assert passes_memory_cap(1000, ceiling) is True
-    assert passes_memory_cap(1001, ceiling) is False
-    assert passes_memory_cap(10 ** 9, floor) is True
-
-    print("scoring self-check OK")

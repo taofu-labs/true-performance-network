@@ -5,8 +5,7 @@ from cli.commands.register import register
 from cli.commands.competitions import competitions
 from cli.commands.upload import upload
 from cli.commands.benchmark import benchmark
-from cli.commands.commit import commit
-from cli.commands.publish import publish
+from cli.commands.submit import submit
 from cli.commands.status import status
 from cli.commands.collateral_status import collateral_status
 from cli.commands.version import get_version
@@ -65,8 +64,7 @@ app.command("register")(register)
 app.command("competitions")(competitions)
 app.command("upload")(upload)
 app.command("benchmark")(benchmark)
-app.command("commit")(commit)
-app.command("publish")(publish)
+app.command("submit")(submit)
 app.command("status")(status)
 app.command("collateral-status")(collateral_status)
 app.command("version")(get_version)

@@ -33,6 +33,6 @@ class HealthServerMixin:
         if validator_settings.LAUNCH_HEALTH:
             await self.health_site.start()
             logger.info(
-                f"Miner {getattr(self, 'hotkey', 'N/A')} healthcheck API started on "
+                f"Validator {getattr(self, 'hotkey', 'N/A')} healthcheck API started on "
                 f"http://{validator_settings.VALIDATOR_HEALTH_HOST}:{validator_settings.VALIDATOR_HEALTH_PORT}{validator_settings.VALIDATOR_HEALTH_ENDPOINT}"
             )

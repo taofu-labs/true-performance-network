@@ -14,50 +14,39 @@ workspace `.venv`'s pytest.)
 Everything under `*/tests/` runs against mocks/fakes — no network, no chain,
 no Docker. Bittensor is faked at the `common.chain` seam (`get_subtensor`,
 `get_wallet`, etc.) or via constructor injection on `Validator`
-(`subtensor=`, `metagraph=`, `wallet=`). The benchmark coordinator uses the
-shipped `MockCoordinator` (`competition.benchmark_client`) instead of a real
-HTTP call.
-
-`addopts = "-m 'not integration'"` excludes tests tagged `integration`.
-Nothing carries that marker today — removing the precheck container left the
-whole suite runnable in-process — so `pytest` runs everything.
+(`subtensor=`, `metagraph=`, `wallet=`). The benchmark coordinator is a
+scripted fake in each test file.
 
 ## End-to-end competition flow
 
-`src/validator/tests/test_e2e_flow.py` drives a whole competition — reveal,
-run-id verification, ranking, scoring, weights — with only the benchmark
-coordinator mocked. The validator downloads nothing and runs no inference, so
-this needs no Docker, no network and no GPU, and runs in the default suite.
+`src/validator/tests/test_e2e_flow.py` drives one competition through the real
+leader API and evaluation loop, with only the chain and the benchmark
+coordinator faked. It needs no Docker, no network and no GPU, and runs in the
+default suite.
 
 ```bash
 uv run python -m pytest src/validator/tests/test_e2e_flow.py -v
 ```
 
-Covered: a verified run scoring and winning; an unverified run (benchmarked a
-different repo) scoring 0.0 and losing to an honest lower-scoring miner; a
-sha256 that contradicts the coordinator's hash scoring 0 without banning; a
-measured memory figure above the competition cap rejecting the candidate; and
-a run reporting no memory figure at all not being scored.
+Covered: an admin creates the competition and sets a seed king (weights burn);
+two signed submissions, one taking the hill and one short of the required
+improvement (weights go to the king); a new version closing the old one and
+starting an empty hill that the next submission takes.
 
 ## Real chain integration (manual)
 
 The localnet setup in `docker/localnet/` + `scripts/setup-localnet.sh` +
 `scripts/dev.sh` (see `docs/Contributor.md`) is the way to exercise real
-chain behavior end to end — commits, reveals, weight-setting — against a
+chain behavior end to end — registration, signed submissions, weight-setting — against a
 fast-runtime subtensor. This is not wired into the default pytest suite;
 run it manually when you need to validate real chain interaction, not as
 part of routine test runs.
 
-`pyproject.toml` registers an `integration` pytest marker ("exercises real
-external deps (localnet); run manually, not part of default suite")
-for tests that need this kind of real dependency — use it to tag any test
-that shouldn't run in the fast unit suite.
-
 ### Mocked benchmark runs on localnet
 
 Miners own their run ids in the live flow — the validator only polls them — so
-`MockCoordinator` reports any id it did not generate itself as
-`unknown run_id`. To drive a full localnet competition with benchmarks mocked
+`MockCoordinator` (the default `BENCHMARK_BACKEND=mock`) serves only the runs
+you give it and reports any other id as `unknown run_id`. To drive a full localnet competition with benchmarks mocked
 and everything else real, pre-register the ids in a JSON file and point
 `MOCK_RUNS_FILE` at it:
 
@@ -69,7 +58,8 @@ and everything else real, pre-register the ids in a JSON file and point
     "file": "model-q4.gguf",
     "file_sha256": "<64 hex>",
     "benchmark": "mmlu",
-    "score": 0.82
+    "score": 0.82,
+    "measured_memory_bytes": 512000000
   }
 }
 ```
@@ -79,30 +69,14 @@ MOCK_RUNS_FILE=./mock_runs.json TPN_DOTENV_PATH=.env.localnet \
   uv run --package validator python src/validator/main.py
 ```
 
-`repo`, `revision` and `file` must match what the miner commits, or the run is
+Optional per run: `"status": "running"` (never completes, for the unfinished-run
+rejection) and `comparison`, `base_repo`, `dataset` (passed through as a KL
+comparison run reports them).
+
+`repo`, `revision` and `file` must match what the miner submits, or the run is
 rejected exactly as a real mismatch would be. An id absent from the file still
 fails, so verification is never weakened. Only `MockCoordinator` reads this —
 `BENCHMARK_BACKEND=http` ignores it.
-
-### Commit reveals on a fast-runtime chain
-
-TLE reveals are scheduled in drand rounds (wall-clock), but `scan_reveals`
-accepts them by block height, within `reveal_grace_blocks` of
-`commit_end_block`. The two only line up while `--block-time` matches the
-chain's real rate.
-
-Localnet's fast runtime drifts enough for this to matter: a commit placed far
-ahead of `commit_end_block` can auto-decrypt a hundred blocks early and get
-discarded, ending the competition with `failed_no_reveals` despite a perfectly
-valid payload. Mainnet holds close to 12s, so the default 150-block grace
-absorbs it there.
-
-When testing on localnet: measure the real block rate, pass it as
-`--block-time`, keep the commit window short, and give the competition a
-generous `reveal_grace_blocks`. If reveals are being dropped, the validator
-logs the reason at DEBUG:
-
-    reveal_block=1017 outside window for commit_end_block=1133
 
 ## Coordinator payload shapes
 
